@@ -1,3 +1,6 @@
+# Upstream clone (its own git repo, tracked separately)
+/TAK-Portal/
+
 # Node
 node_modules/
 npm-debug.log*
