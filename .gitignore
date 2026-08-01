@@ -31,6 +31,9 @@ logs/
 *.log
 reports/
 
+# Claude Code local harness state
+.claude/
+
 # OS / editor cruft
 .DS_Store
 Thumbs.db

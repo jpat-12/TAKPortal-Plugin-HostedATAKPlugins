@@ -1,0 +1,1627 @@
+From cc87464ccdb625c39216f7e34e6aadc20488a831 Mon Sep 17 00:00:00 2001
+From: jpat-12 <jpat-12@users.noreply.github.com>
+Date: Sat, 1 Aug 2026 00:14:31 -0500
+Subject: [PATCH] Serve managed plugins to ATAK devices via the Update Server
+ protocol
+
+Extends the Plugin Manager so plugins already downloaded/uploaded through
+it can be pulled straight onto ATAK devices via Settings -> TAK Package
+Mgmt Preferences -> Remote Repository Configuration, with no separate
+distribution server needed.
+
+- services/apkInspect.service.js: extracts package name, version, the
+  plugin-api compatibility string, and SHA-256 hash directly from an APK
+  (app-info-parser, no aapt/Android SDK dependency).
+- services/productRepo.service.js + routes/repo.routes.js: generate
+  product.inf/product.infz on the fly from the plugin manifest and serve
+  it plus the APK/icon files at /repo/*, mounted outside the Authentik
+  session gate since ATAK's client only speaks Basic Auth/Bearer/anon.
+- services/repoAuth.middleware.js: optional Basic Auth (scrypt-hashed,
+  no native deps) and a light per-IP rate limit, since /repo is the
+  app's first surface reachable without an Authentik session.
+- plugins.service.js ingest paths (upload/URL download/TAK.gov download)
+  now inspect every APK at ingest time; scripts/backfill-plugin-metadata.js
+  migrates plugins uploaded before this feature existed.
+- Admin panel in Plugin Manager to enable/disable the repo and Basic
+  Auth, and see how many plugins are currently eligible.
+- docs/atak-plugin-repo.md, docs/caddy.md (@public path needs /repo/*
+  or ATAK gets an HTML login page instead of the plugin list).
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ CHANGELOG.md                        |   3 +
+ README.md                           |   1 +
+ assets/plugin-icon-placeholder.png  | Bin 0 -> 202 bytes
+ docs/atak-plugin-repo.md            |  62 +++++++++
+ docs/caddy.md                       |   6 +-
+ package-lock.json                   | 200 ++++++++++++++++++++++++++--
+ package.json                        |   1 +
+ routes/plugins.routes.js            |  60 ++++++++-
+ routes/repo.routes.js               |  51 +++++++
+ scripts/backfill-plugin-metadata.js |  45 +++++++
+ scripts/run-tests.js                |   2 +
+ server.js                           |  10 ++
+ services/apkInspect.service.js      | 111 +++++++++++++++
+ services/plugins.service.js         |  85 +++++++++++-
+ services/productRepo.service.js     |  89 +++++++++++++
+ services/repoAuth.middleware.js     | 109 +++++++++++++++
+ settings.example.json               |   4 +
+ tests/apkInspect.test.js            |  54 ++++++++
+ tests/productRepo.test.js           |  82 ++++++++++++
+ views/plugin-manager.ejs            | 113 ++++++++++++++++
+ 20 files changed, 1068 insertions(+), 20 deletions(-)
+ create mode 100644 assets/plugin-icon-placeholder.png
+ create mode 100644 docs/atak-plugin-repo.md
+ create mode 100644 routes/repo.routes.js
+ create mode 100644 scripts/backfill-plugin-metadata.js
+ create mode 100644 services/apkInspect.service.js
+ create mode 100644 services/productRepo.service.js
+ create mode 100644 services/repoAuth.middleware.js
+ create mode 100644 tests/apkInspect.test.js
+ create mode 100644 tests/productRepo.test.js
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index c89502a..b625a04 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -12,6 +12,9 @@ Planned features can be accessed [here](docs/roadmap.md)
+ 
+ ## Version History
+ 
++### Unreleased
++🎉 `New Feature` - Plugin Manager - Plugins can now be served directly to ATAK devices via ATAK's built-in Update Server feature (Settings → TAK Package Mgmt Preferences → Remote Repository Configuration), with optional HTTP Basic Auth. See [docs/atak-plugin-repo.md](docs/atak-plugin-repo.md).
++
+ ### v1.3.58 - 7/31/26
+ 🐛 `Bug Fix` - Fixes issue with overlapping text on mutual aid packets in the role/team sections.
+ 
+diff --git a/README.md b/README.md
+index 0902872..14ab140 100644
+--- a/README.md
++++ b/README.md
+@@ -109,4 +109,5 @@ cd ~/TAK-Portal && ./takportal help
+ 
+ ## Additional Guides
+ - [Authentik Password Reset / Self service](docs/authentik-password-portal.md)
++- [ATAK Plugin Repo (Update Server)](docs/atak-plugin-repo.md)
+ - [FAQ](docs/faq.md)
+\ No newline at end of file
+diff --git a/assets/plugin-icon-placeholder.png b/assets/plugin-icon-placeholder.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..061bd6d59ae15408add6d8b2cf418fa76f9e46e7
+GIT binary patch
+literal 202
+zcmeAS@N?(olHy`uVBq!ia0vp^4j|0I1|(Ny7TyC=6FprVLn`LHy|9tD!GMAJ;2F=8
+z3}-xDPg*5%9^ro4m9P8y*f#m%r*5?i_#E)y1JcUROVb&F2I2?ujDIW{zBXFnz`LF@
+Y%3b~I%_H)m$Qopjr>mdKI;Vst0OSEXb^rhX
+
+literal 0
+HcmV?d00001
+
+diff --git a/docs/atak-plugin-repo.md b/docs/atak-plugin-repo.md
+new file mode 100644
+index 0000000..cc2a66a
+--- /dev/null
++++ b/docs/atak-plugin-repo.md
+@@ -0,0 +1,62 @@
++# ATAK Plugin Repo (Update Server)
++
++TAK Portal's Plugin Manager can serve the plugins it already manages (TAK.gov downloads and
++manual uploads) directly to ATAK devices, using ATAK's built-in **Update Server** feature. This
++means field devices can install and update plugins straight from your TAK Portal, without a
++separate distribution server.
++
++## Setup
++
++1. Open **Plugin Manager** in TAK Portal and download or upload at least one plugin.
++2. Expand the **ATAK Update Server** section near the bottom of the page. It shows how many of
++   your uploaded plugins are currently visible to ATAK devices, and the exact URL to give them.
++   - A plugin only becomes visible once TAK Portal has extracted its package name, SHA-256 hash,
++     and ATAK plugin-api version from the APK itself. This happens automatically at
++     upload/download time. If a plugin isn't showing up, see Troubleshooting below.
++3. Make sure **Enable ATAK Update Server** is checked, then click **Save**.
++4. (Optional) Check **Require HTTP Basic Auth** and set a username/password if you want to
++   restrict who can pull plugins from this URL — useful if TAK Portal is reachable from outside
++   a trusted network. Leave it off if your deployment is already VPN/network-restricted.
++5. Copy the repo URL shown (e.g. `https://portal.example.org/repo/`).
++
++## On the ATAK device
++
++1. Open ATAK.
++2. Go to **Settings → TAK Package Mgmt Preferences → Remote Repository Configuration**.
++3. Enable **Update Server**.
++4. Set **Update Server URL** to the URL from step 5 above.
++5. If you enabled Basic Auth, ATAK will prompt for the username/password the first time it
++   syncs.
++6. Trigger a manual sync (or wait for Auto Sync). Plugins should appear in ATAK's plugin list
++   with the correct name, icon, and version, ready to install.
++
++Updating a plugin later (re-uploading a newer build, or pulling a newer version from TAK.gov)
++automatically bumps what ATAK sees as available — devices will show "update available" the next
++time they sync.
++
++## Troubleshooting
++
++- **A plugin isn't showing up on devices.** Check the count in the ATAK Update Server panel
++  ("X of Y plugins currently visible"). A plugin is excluded if TAK Portal couldn't determine its
++  package name, SHA-256 hash, or ATAK plugin-api compatibility from the APK — this can happen for
++  plugins uploaded before this feature existed. Run the one-time backfill:
++  ```
++  node scripts/backfill-plugin-metadata.js
++  ```
++- **ATAK says "Update Server must be HTTPs".** ATAK refuses any Update Server URL that isn't
++  `https://`. Confirm TAK Portal's public URL (`TAK_PORTAL_PUBLIC_URL` in Settings) is actually
++  `https://`, and that your reverse proxy isn't serving it over plain HTTP.
++- **A device keeps re-downloading the same APK instead of using its cached copy.** This usually
++  means the published SHA-256 doesn't match the actual file, most often from a manifest entry
++  that predates this feature. Re-run the backfill script above.
++- **Using the documented Caddy config and devices get an HTML login page instead of the plugin
++  list.** Your `@public` path allowlist in the Caddyfile needs `/repo/*` added — see
++  [docs/caddy.md](caddy.md). ATAK's HTTP client cannot follow an Authentik SSO redirect.
++
++## How it works (for developers)
++
++See [PLAN.md](../PLAN.md) in the design-doc repo for the full protocol reference (reverse
++engineered from the ATAK-CIV SDK) and implementation notes. In short: `/repo/product.infz` is a
++ZIP built on the fly from the plugin manifest, `/repo/apk/:id` and `/repo/icon/:id` stream the
++underlying files, and these routes are deliberately reachable without an Authentik session — the
++ATAK client only ever speaks HTTP Basic Auth, Bearer, or anonymous.
+diff --git a/docs/caddy.md b/docs/caddy.md
+index 94ef7eb..011618e 100644
+--- a/docs/caddy.md
++++ b/docs/caddy.md
+@@ -18,8 +18,12 @@ takportal.your-domain-here.com {  # Your TAK Portal DNS Address
+         reverse_proxy /outpost.goauthentik.io/* http://192.168.1.100:9000  # Your Authentik Internal IP Address and Port
+ 
+         # Public paths that do NOT require authentication
++        # /repo/* is the ATAK plugin Update Server (see docs/atak-plugin-repo.md) — ATAK's
++        # own HTTP client only speaks Basic Auth / Bearer / anonymous, never Authentik SSO,
++        # so it must stay outside forward_auth or devices will get an HTML login page
++        # instead of product.infz.
+         @public {
+-            path /request-access* /lookup* /locate/* /styles.css /favicon.ico /branding/* /public/*
++            path /request-access* /lookup* /locate/* /styles.css /favicon.ico /branding/* /public/* /repo/*
+         }
+ 
+         # Allow public assets without auth
+diff --git a/package-lock.json b/package-lock.json
+index 1c810ea..5b93bf3 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -1,18 +1,19 @@
+ {
+   "name": "tak-portal",
+-  "version": "1.3.46",
++  "version": "1.3.58",
+   "lockfileVersion": 3,
+   "requires": true,
+   "packages": {
+     "": {
+       "name": "tak-portal",
+-      "version": "1.3.46",
++      "version": "1.3.58",
+       "license": "ISC",
+       "dependencies": {
+         "@tak-ps/node-cot": "^14.42.1",
+         "@tak-ps/node-tak": "^12.18.3",
+         "@tmcw/togeojson": "^7.1.2",
+         "@xmldom/xmldom": "^0.9.10",
++        "app-info-parser": "^1.1.6",
+         "archiver": "^7.0.1",
+         "axios": "^1.18.1",
+         "dotenv": "^17.4.2",
+@@ -645,7 +646,6 @@
+       "resolved": "https://registry.npmjs.org/@jimp/custom/-/custom-0.22.12.tgz",
+       "integrity": "sha512-xcmww1O/JFP2MrlGUMd3Q78S3Qu6W3mYTXYuIqFq33EorgYHV/HqymHfXy9GjiCJ7OI+7lWx6nYFOzU7M4rd1Q==",
+       "license": "MIT",
+-      "peer": true,
+       "dependencies": {
+         "@jimp/core": "^0.22.12"
+       }
+@@ -682,7 +682,6 @@
+       "resolved": "https://registry.npmjs.org/@jimp/plugin-blit/-/plugin-blit-0.22.12.tgz",
+       "integrity": "sha512-xslz2ZoFZOPLY8EZ4dC29m168BtDx95D6K80TzgUi8gqT7LY6CsajWO0FAxDwHz6h0eomHMfyGX0stspBrTKnQ==",
+       "license": "MIT",
+-      "peer": true,
+       "dependencies": {
+         "@jimp/utils": "^0.22.12"
+       },
+@@ -695,7 +694,6 @@
+       "resolved": "https://registry.npmjs.org/@jimp/plugin-blur/-/plugin-blur-0.22.12.tgz",
+       "integrity": "sha512-S0vJADTuh1Q9F+cXAwFPlrKWzDj2F9t/9JAbUvaaDuivpyWuImEKXVz5PUZw2NbpuSHjwssbTpOZ8F13iJX4uw==",
+       "license": "MIT",
+-      "peer": true,
+       "dependencies": {
+         "@jimp/utils": "^0.22.12"
+       },
+@@ -720,7 +718,6 @@
+       "resolved": "https://registry.npmjs.org/@jimp/plugin-color/-/plugin-color-0.22.12.tgz",
+       "integrity": "sha512-xImhTE5BpS8xa+mAN6j4sMRWaUgUDLoaGHhJhpC+r7SKKErYDR0WQV4yCE4gP+N0gozD0F3Ka1LUSaMXrn7ZIA==",
+       "license": "MIT",
+-      "peer": true,
+       "dependencies": {
+         "@jimp/utils": "^0.22.12",
+         "tinycolor2": "^1.6.0"
+@@ -764,7 +761,6 @@
+       "resolved": "https://registry.npmjs.org/@jimp/plugin-crop/-/plugin-crop-0.22.12.tgz",
+       "integrity": "sha512-FNuUN0OVzRCozx8XSgP9MyLGMxNHHJMFt+LJuFjn1mu3k0VQxrzqbN06yIl46TVejhyAhcq5gLzqmSCHvlcBVw==",
+       "license": "MIT",
+-      "peer": true,
+       "dependencies": {
+         "@jimp/utils": "^0.22.12"
+       },
+@@ -888,7 +884,6 @@
+       "resolved": "https://registry.npmjs.org/@jimp/plugin-resize/-/plugin-resize-0.22.12.tgz",
+       "integrity": "sha512-3NyTPlPbTnGKDIbaBgQ3HbE6wXbAlFfxHVERmrbqAi8R3r6fQPxpCauA8UVDnieg5eo04D0T8nnnNIX//i/sXg==",
+       "license": "MIT",
+-      "peer": true,
+       "dependencies": {
+         "@jimp/utils": "^0.22.12"
+       },
+@@ -901,7 +896,6 @@
+       "resolved": "https://registry.npmjs.org/@jimp/plugin-rotate/-/plugin-rotate-0.22.12.tgz",
+       "integrity": "sha512-9YNEt7BPAFfTls2FGfKBVgwwLUuKqy+E8bDGGEsOqHtbuhbshVGxN2WMZaD4gh5IDWvR+emmmPPWGgaYNYt1gA==",
+       "license": "MIT",
+-      "peer": true,
+       "dependencies": {
+         "@jimp/utils": "^0.22.12"
+       },
+@@ -917,7 +911,6 @@
+       "resolved": "https://registry.npmjs.org/@jimp/plugin-scale/-/plugin-scale-0.22.12.tgz",
+       "integrity": "sha512-dghs92qM6MhHj0HrV2qAwKPMklQtjNpoYgAB94ysYpsXslhRTiPisueSIELRwZGEr0J0VUxpUY7HgJwlSIgGZw==",
+       "license": "MIT",
+-      "peer": true,
+       "dependencies": {
+         "@jimp/utils": "^0.22.12"
+       },
+@@ -1134,7 +1127,6 @@
+       "resolved": "https://registry.npmjs.org/@tak-ps/node-cot/-/node-cot-14.42.1.tgz",
+       "integrity": "sha512-2UVbhJ5jVE/z9oC0X1Fht2bvC3wtNjj/xAdWM5GJV5WX2AHHK1v+OXe3GqVGBkxq9ycNs8yuztmxxFJqhDKmFg==",
+       "license": "MIT",
+-      "peer": true,
+       "dependencies": {
+         "@archiver/archiver": "^0.1.0",
+         "@openaddresses/batch-error": "^2.4.0",
+@@ -1765,6 +1757,23 @@
+       "integrity": "sha512-uMgjozySS8adZZYePpaWs8cxB9/kdzmpX6SgJZ+wbz1K5eYk5QMYDVJaZKhxyIHUdnnJkfR7SVgStgH7LkGUyg==",
+       "license": "MIT"
+     },
++    "node_modules/app-info-parser": {
++      "version": "1.1.6",
++      "resolved": "https://registry.npmjs.org/app-info-parser/-/app-info-parser-1.1.6.tgz",
++      "integrity": "sha512-ZAFCM0bN88cbpsMoRhL/JfdX3b+nb5iBEXcu30xABvbaqtw6tXfHujDnuKSpNmA3P0uwpkIxTV/Wun5HfEch8A==",
++      "license": "MIT",
++      "dependencies": {
++        "bplist-parser": "^0.2.0",
++        "bytebuffer": "^5.0.1",
++        "cgbi-to-png": "^1.0.7",
++        "commander": "^7.2.0",
++        "isomorphic-unzip": "^1.1.5",
++        "plist": "^3.0.1"
++      },
++      "bin": {
++        "app-info-parser": "bin/index.js"
++      }
++    },
+     "node_modules/append-field": {
+       "version": "1.0.0",
+       "resolved": "https://registry.npmjs.org/append-field/-/append-field-1.0.0.tgz",
+@@ -1865,7 +1874,6 @@
+       "resolved": "https://registry.npmjs.org/bare-events/-/bare-events-2.8.2.tgz",
+       "integrity": "sha512-riJjyv1/mHLIPX4RwiK+oW9/4c3TEUeORHKefKAKnZ5kyslbN+HXowtbaVEqt4IMUB7OXlfixcs6gsFeo/jhiQ==",
+       "license": "Apache-2.0",
+-      "peer": true,
+       "peerDependencies": {
+         "bare-abort-controller": "*"
+       },
+@@ -2035,6 +2043,18 @@
+         "url": "https://opencollective.com/express"
+       }
+     },
++    "node_modules/bplist-parser": {
++      "version": "0.2.0",
++      "resolved": "https://registry.npmjs.org/bplist-parser/-/bplist-parser-0.2.0.tgz",
++      "integrity": "sha512-z0M+byMThzQmD9NILRniCUXYsYpjwnlO8N5uCFaCqIOpqRsJCrQL9NK3JsD67CN5a08nF5oIL2bD6loTdHOuKw==",
++      "license": "MIT",
++      "dependencies": {
++        "big-integer": "^1.6.44"
++      },
++      "engines": {
++        "node": ">= 5.10.0"
++      }
++    },
+     "node_modules/brace-expansion": {
+       "version": "2.1.1",
+       "resolved": "https://registry.npmjs.org/brace-expansion/-/brace-expansion-2.1.1.tgz",
+@@ -2119,6 +2139,14 @@
+         "node": ">=0.10"
+       }
+     },
++    "node_modules/bufferpack": {
++      "version": "0.0.6",
++      "resolved": "https://registry.npmjs.org/bufferpack/-/bufferpack-0.0.6.tgz",
++      "integrity": "sha512-MTWvLHElqczrIVhge9qHtqgNigJFyh0+tCDId5yCbFAfuekHWIG+uAgvoHVflwrDPuY/e47JE1ki5qcM7w4uLg==",
++      "engines": {
++        "node": "*"
++      }
++    },
+     "node_modules/buffers": {
+       "version": "0.1.1",
+       "resolved": "https://registry.npmjs.org/buffers/-/buffers-0.1.1.tgz",
+@@ -2147,6 +2175,27 @@
+         "node": ">=10.16.0"
+       }
+     },
++    "node_modules/bytebuffer": {
++      "version": "5.0.1",
++      "resolved": "https://registry.npmjs.org/bytebuffer/-/bytebuffer-5.0.1.tgz",
++      "integrity": "sha512-IuzSdmADppkZ6DlpycMkm8l9zeEq16fWtLvunEwFiYciR/BHo4E8/xs5piFquG+Za8OWmMqHF8zuRviz2LHvRQ==",
++      "license": "Apache-2.0",
++      "dependencies": {
++        "long": "~3"
++      },
++      "engines": {
++        "node": ">=0.8"
++      }
++    },
++    "node_modules/bytebuffer/node_modules/long": {
++      "version": "3.2.0",
++      "resolved": "https://registry.npmjs.org/long/-/long-3.2.0.tgz",
++      "integrity": "sha512-ZYvPPOMqUwPoDsbJaR10iQJYnMuZhRTvHYl62ErLIEX7RgFlziSBUUvrt3OVfc47QlHHpzPZYP17g3Fv7oeJkg==",
++      "license": "Apache-2.0",
++      "engines": {
++        "node": ">=0.6"
++      }
++    },
+     "node_modules/bytes": {
+       "version": "3.1.2",
+       "resolved": "https://registry.npmjs.org/bytes/-/bytes-3.1.2.tgz",
+@@ -2203,6 +2252,18 @@
+         "follow-redirects": "^1.15.6"
+       }
+     },
++    "node_modules/cgbi-to-png": {
++      "version": "1.0.7",
++      "resolved": "https://registry.npmjs.org/cgbi-to-png/-/cgbi-to-png-1.0.7.tgz",
++      "integrity": "sha512-YR80kxTPuq9oRpZUdQmNEQWrmTKLINk1cfLVfyrV7Rfr9KLtLJdcockPKbreIr4JYAq+DhHBR7w+WA/tF5VDaQ==",
++      "license": "mit",
++      "dependencies": {
++        "bufferpack": "0.0.6",
++        "crc": "^3.3.0",
++        "stream-to-buffer": "^0.1.0",
++        "streamifier": "^0.1.1"
++      }
++    },
+     "node_modules/chainsaw": {
+       "version": "0.1.0",
+       "resolved": "https://registry.npmjs.org/chainsaw/-/chainsaw-0.1.0.tgz",
+@@ -2390,6 +2451,15 @@
+         "node": ">= 0.8"
+       }
+     },
++    "node_modules/commander": {
++      "version": "7.2.0",
++      "resolved": "https://registry.npmjs.org/commander/-/commander-7.2.0.tgz",
++      "integrity": "sha512-QrWXB+ZQSVPmIWIhtEO9H+gwHaMGYiF5ChvoJ+K9ZGHG/sVsa6yiesAD1GC/x46sET00Xlwo1u49RVVVzvcSkw==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 10"
++      }
++    },
+     "node_modules/compress-commons": {
+       "version": "6.0.2",
+       "resolved": "https://registry.npmjs.org/compress-commons/-/compress-commons-6.0.2.tgz",
+@@ -2501,6 +2571,15 @@
+         "node": ">=10.0.0"
+       }
+     },
++    "node_modules/crc": {
++      "version": "3.8.0",
++      "resolved": "https://registry.npmjs.org/crc/-/crc-3.8.0.tgz",
++      "integrity": "sha512-iX3mfgcTMIq3ZKLIsVFAbv7+Mc10kxabAGQb8HvjA1o3T1PIYprbakQ65d3I+2HGHt6nSKkM9PYjgoJO2KcFBQ==",
++      "license": "MIT",
++      "dependencies": {
++        "buffer": "^5.1.0"
++      }
++    },
+     "node_modules/crc-32": {
+       "version": "1.2.2",
+       "resolved": "https://registry.npmjs.org/crc-32/-/crc-32-1.2.2.tgz",
+@@ -3004,6 +3083,15 @@
+       ],
+       "license": "BSD-3-Clause"
+     },
++    "node_modules/fd-slicer": {
++      "version": "1.1.0",
++      "resolved": "https://registry.npmjs.org/fd-slicer/-/fd-slicer-1.1.0.tgz",
++      "integrity": "sha512-cE1qsB/VwyQozZ+q1dGxR8LBYNZeofhEdUNGSMbQD3Gw2lAzX9Zb3uIU6Ebc/Fmyjo9AWWfnn0AUCHqtevs/8g==",
++      "license": "MIT",
++      "dependencies": {
++        "pend": "~1.2.0"
++      }
++    },
+     "node_modules/file-type": {
+       "version": "16.5.4",
+       "resolved": "https://registry.npmjs.org/file-type/-/file-type-16.5.4.tgz",
+@@ -3661,6 +3749,16 @@
+         "whatwg-fetch": "^3.4.1"
+       }
+     },
++    "node_modules/isomorphic-unzip": {
++      "version": "1.1.5",
++      "resolved": "https://registry.npmjs.org/isomorphic-unzip/-/isomorphic-unzip-1.1.5.tgz",
++      "integrity": "sha512-2McA51lWhmO3Kk438jxVcYeh6L+AOqVnl9XdX1yI7GlLA9RwEyTBgGem1rNuRIU2abAmOiv+IagThdUxASY4IA==",
++      "license": "MIT",
++      "dependencies": {
++        "buffer": "^5.0.7",
++        "yauzl": "^2.8.0"
++      }
++    },
+     "node_modules/jackspeak": {
+       "version": "3.4.3",
+       "resolved": "https://registry.npmjs.org/jackspeak/-/jackspeak-3.4.3.tgz",
+@@ -4467,6 +4565,12 @@
+         "node": ">=14.0.0"
+       }
+     },
++    "node_modules/pend": {
++      "version": "1.2.0",
++      "resolved": "https://registry.npmjs.org/pend/-/pend-1.2.0.tgz",
++      "integrity": "sha512-F3asv42UuXchdzt+xXqfW1OGlVBe+mxa2mqI0pg5yAHZPvFmY3Y6drSf/GQ1A86WgWEN9Kzh/WrgKa6iGcHXLg==",
++      "license": "MIT"
++    },
+     "node_modules/phin": {
+       "version": "3.7.1",
+       "resolved": "https://registry.npmjs.org/phin/-/phin-3.7.1.tgz",
+@@ -4519,6 +4623,29 @@
+         "node": ">=4.0.0"
+       }
+     },
++    "node_modules/plist": {
++      "version": "3.1.1",
++      "resolved": "https://registry.npmjs.org/plist/-/plist-3.1.1.tgz",
++      "integrity": "sha512-ZIfcLJC+7E7FBFnDxm9MPmt7D+DidyQ26lewieO75AdhA2ayMtsJSES0iWzqJQbcVRSrTufQoy0DR94xHue0oA==",
++      "license": "MIT",
++      "dependencies": {
++        "@xmldom/xmldom": "^0.9.10",
++        "base64-js": "^1.5.1",
++        "xmlbuilder": "^15.1.1"
++      },
++      "engines": {
++        "node": ">=10.4.0"
++      }
++    },
++    "node_modules/plist/node_modules/xmlbuilder": {
++      "version": "15.1.1",
++      "resolved": "https://registry.npmjs.org/xmlbuilder/-/xmlbuilder-15.1.1.tgz",
++      "integrity": "sha512-yMqGBqtXyeN1e3TGYvgNgDVZ3j84W4cwkOXQswghol6APgZWaff9lnbvN7MHYJOiXsvGPXtjTYJEiC9J2wv9Eg==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=8.0"
++      }
++    },
+     "node_modules/png-js": {
+       "version": "1.1.0",
+       "resolved": "https://registry.npmjs.org/png-js/-/png-js-1.1.0.tgz",
+@@ -5174,6 +5301,36 @@
+         "node": ">= 0.8"
+       }
+     },
++    "node_modules/stream-to": {
++      "version": "0.2.2",
++      "resolved": "https://registry.npmjs.org/stream-to/-/stream-to-0.2.2.tgz",
++      "integrity": "sha512-Kg1BSDTwgGiVMtTCJNlo7kk/xzL33ZuZveEBRt6rXw+f1WLK/8kmz2NVCT/Qnv0JkV85JOHcLhD82mnXsR3kPw==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.10.0"
++      }
++    },
++    "node_modules/stream-to-buffer": {
++      "version": "0.1.0",
++      "resolved": "https://registry.npmjs.org/stream-to-buffer/-/stream-to-buffer-0.1.0.tgz",
++      "integrity": "sha512-Da4WoKaZyu3nf+bIdIifh7IPkFjARBnBK+pYqn0EUJqksjV9afojjaCCHUemH30Jmu7T2qcKvlZm2ykN38uzaw==",
++      "license": "MIT",
++      "dependencies": {
++        "stream-to": "~0.2.0"
++      },
++      "engines": {
++        "node": ">= 0.8"
++      }
++    },
++    "node_modules/streamifier": {
++      "version": "0.1.1",
++      "resolved": "https://registry.npmjs.org/streamifier/-/streamifier-0.1.1.tgz",
++      "integrity": "sha512-zDgl+muIlWzXNsXeyUfOk9dChMjlpkq0DRsxujtYPgyJ676yQ8jEm6zzaaWHFDg5BNcLuif0eD2MTyJdZqXpdg==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=0.10"
++      }
++    },
+     "node_modules/streamsearch": {
+       "version": "1.1.0",
+       "resolved": "https://registry.npmjs.org/streamsearch/-/streamsearch-1.1.0.tgz",
+@@ -5905,6 +6062,25 @@
+         "node": ">=8"
+       }
+     },
++    "node_modules/yauzl": {
++      "version": "2.10.0",
++      "resolved": "https://registry.npmjs.org/yauzl/-/yauzl-2.10.0.tgz",
++      "integrity": "sha512-p4a9I6X6nu6IhoGmBqAcbJy1mlC4j27vEPZX9F4L4/vZT3Lyq1VkFHw/V/PUcB9Buo+DG3iHkT0x3Qya58zc3g==",
++      "license": "MIT",
++      "dependencies": {
++        "buffer-crc32": "~0.2.3",
++        "fd-slicer": "~1.1.0"
++      }
++    },
++    "node_modules/yauzl/node_modules/buffer-crc32": {
++      "version": "0.2.13",
++      "resolved": "https://registry.npmjs.org/buffer-crc32/-/buffer-crc32-0.2.13.tgz",
++      "integrity": "sha512-VO9Ht/+p3SN7SKWqcrgEzjGbRSJYTx+Q1pTQC0wrWqHx0vpJraQ6GtHx8tvcg1rlK1byhU5gccxgOgj7B0TDkQ==",
++      "license": "MIT",
++      "engines": {
++        "node": "*"
++      }
++    },
+     "node_modules/zip-stream": {
+       "version": "6.0.1",
+       "resolved": "https://registry.npmjs.org/zip-stream/-/zip-stream-6.0.1.tgz",
+diff --git a/package.json b/package.json
+index d66dbe2..5328085 100644
+--- a/package.json
++++ b/package.json
+@@ -24,6 +24,7 @@
+     "@tak-ps/node-tak": "^12.18.3",
+     "@tmcw/togeojson": "^7.1.2",
+     "@xmldom/xmldom": "^0.9.10",
++    "app-info-parser": "^1.1.6",
+     "archiver": "^7.0.1",
+     "axios": "^1.18.1",
+     "dotenv": "^17.4.2",
+diff --git a/routes/plugins.routes.js b/routes/plugins.routes.js
+index 1232459..02f97ba 100644
+--- a/routes/plugins.routes.js
++++ b/routes/plugins.routes.js
+@@ -9,6 +9,9 @@ const fs = require("fs");
+ const pluginsSvc = require("../services/plugins.service");
+ const auditSvc = require("../services/auditLog.service");
+ const multer = require("multer");
++const settingsSvc = require("../services/settings.service");
++const repoAuth = require("../services/repoAuth.middleware");
++const productRepo = require("../services/productRepo.service");
+ 
+ // Upload plugin APK to temp dir; we copy into data/plugins in the service then remove temp file
+ const upload = multer({
+@@ -254,13 +257,13 @@ router.post("/download", async (req, res) => {
+  * POST /api/plugins/upload
+  * Multipart: single file field "plugin". Adds to data/plugins and manifest.
+  */
+-router.post("/upload", upload.single("plugin"), (req, res) => {
++router.post("/upload", upload.single("plugin"), async (req, res) => {
+   try {
+     if (!req.file || !req.file.path) {
+       return res.status(400).json({ error: "No plugin file uploaded." });
+     }
+     const { name, atakFlavor, atakVersion } = req.body || {};
+-    const result = pluginsSvc.addPluginFromFile(req.file.path, {
++    const result = await pluginsSvc.addPluginFromFile(req.file.path, {
+       name: name || undefined,
+       source: "upload",
+       atakFlavor: atakFlavor || undefined,
+@@ -385,4 +388,57 @@ router.get("/:id/download", (req, res) => {
+   }
+ });
+ 
++/**
++ * GET /api/plugins/repo-settings
++ * Current ATAK Update Server repo settings + eligible/total plugin count.
++ */
++router.get("/repo-settings", (req, res) => {
++  try {
++    const cfg = settingsSvc.getSettings();
++    const { eligibleCount, totalCount } = productRepo.buildProductInf();
++    res.json({
++      enabled: String(cfg.PLUGIN_REPO_ENABLED).toLowerCase() !== "false",
++      basicAuthEnabled: String(cfg.PLUGIN_REPO_BASIC_AUTH_ENABLED).toLowerCase() === "true",
++      basicAuthUser: cfg.PLUGIN_REPO_BASIC_AUTH_USER || "",
++      hasBasicAuthPassword: !!cfg.PLUGIN_REPO_BASIC_AUTH_PASS_HASH,
++      repoUrl: `${productRepo.getPublicBaseUrl()}/repo/`,
++      eligibleCount,
++      totalCount,
++    });
++  } catch (err) {
++    res.status(500).json({ error: toErrorPayload(err) });
++  }
++});
++
++/**
++ * POST /api/plugins/repo-settings
++ * Body: { enabled?, basicAuthEnabled?, basicAuthUser?, basicAuthPassword? }
++ * basicAuthPassword is write-only: only hashed+stored when provided non-empty.
++ */
++router.post("/repo-settings", (req, res) => {
++  try {
++    const { enabled, basicAuthEnabled, basicAuthUser, basicAuthPassword } = req.body || {};
++    const patch = {};
++    if (typeof enabled === "boolean") patch.PLUGIN_REPO_ENABLED = String(enabled);
++    if (typeof basicAuthEnabled === "boolean") patch.PLUGIN_REPO_BASIC_AUTH_ENABLED = String(basicAuthEnabled);
++    if (typeof basicAuthUser === "string") patch.PLUGIN_REPO_BASIC_AUTH_USER = basicAuthUser.trim();
++    if (typeof basicAuthPassword === "string" && basicAuthPassword.length > 0) {
++      patch.PLUGIN_REPO_BASIC_AUTH_PASS_HASH = repoAuth.hashPassword(basicAuthPassword);
++    }
++    settingsSvc.updateSettings(patch);
++    const auditUser = req.authentikUser;
++    auditSvc.logEvent({
++      actor: auditUser,
++      request: { method: req.method, path: req.originalUrl || req.path, ip: req.ip },
++      action: "PLUGIN_REPO_SETTINGS_UPDATED",
++      targetType: "plugin_manager",
++      targetId: null,
++      details: { enabled, basicAuthEnabled, basicAuthUserChanged: typeof basicAuthUser === "string", passwordChanged: !!basicAuthPassword },
++    });
++    res.json({ success: true });
++  } catch (err) {
++    res.status(500).json({ error: toErrorPayload(err) });
++  }
++});
++
+ module.exports = router;
+diff --git a/routes/repo.routes.js b/routes/repo.routes.js
+new file mode 100644
+index 0000000..7794dee
+--- /dev/null
++++ b/routes/repo.routes.js
+@@ -0,0 +1,51 @@
++/**
++ * Device-facing ATAK "Update Server" plugin repo. Mounted at /repo in server.js, outside
++ * requirePermission/portalAuth — ATAK's own HTTP client only speaks Basic Auth / Bearer /
++ * anonymous, never an Authentik cookie session. See PLAN.md §1 for the protocol.
++ *
++ * GET is enough for both GET and HEAD: Express dispatches HEAD to the matching GET handler
++ * with the body stripped automatically.
++ */
++const router = require("express").Router();
++const path = require("path");
++const fs = require("fs");
++const productRepo = require("../services/productRepo.service");
++const pluginsSvc = require("../services/plugins.service");
++
++const PLACEHOLDER_ICON_PATH = path.join(__dirname, "..", "assets", "plugin-icon-placeholder.png");
++
++router.get(["/product.inf", "/:abiVersion/product.inf"], (req, res) => {
++  res.setHeader("Content-Type", "text/plain; charset=utf-8");
++  res.send(productRepo.buildProductInf().text);
++});
++
++router.get(["/product.infz", "/:abiVersion/product.infz"], (req, res) => {
++  productRepo.streamProductInfz(res);
++});
++
++// id-based, never filename-based — id only ever resolves against paths already present
++// in the manifest, which is what rules out path traversal here (see PLAN.md Step 14).
++router.get("/apk/:id", (req, res) => {
++  const filePath = pluginsSvc.getPluginFilePath(req.params.id);
++  if (!filePath || !fs.existsSync(filePath)) return res.status(404).end();
++  res.setHeader("Content-Type", "application/vnd.android.package-archive");
++  res.sendFile(filePath);
++});
++
++router.get("/icon/:id", (req, res) => {
++  if (req.params.id === "placeholder") {
++    if (!fs.existsSync(PLACEHOLDER_ICON_PATH)) return res.status(404).end();
++    res.setHeader("Content-Type", "image/png");
++    return res.sendFile(PLACEHOLDER_ICON_PATH);
++  }
++  const iconPath = pluginsSvc.getPluginIconPath(req.params.id);
++  if (!iconPath || !fs.existsSync(iconPath)) {
++    if (!fs.existsSync(PLACEHOLDER_ICON_PATH)) return res.status(404).end();
++    res.setHeader("Content-Type", "image/png");
++    return res.sendFile(PLACEHOLDER_ICON_PATH);
++  }
++  res.setHeader("Content-Type", iconPath.toLowerCase().endsWith(".webp") ? "image/webp" : "image/png");
++  res.sendFile(iconPath);
++});
++
++module.exports = router;
+diff --git a/scripts/backfill-plugin-metadata.js b/scripts/backfill-plugin-metadata.js
+new file mode 100644
+index 0000000..6e1db6d
+--- /dev/null
++++ b/scripts/backfill-plugin-metadata.js
+@@ -0,0 +1,45 @@
++#!/usr/bin/env node
++/**
++ * One-time migration: fill in sha256/pluginApi/package_name/version/etc. for plugin
++ * manifest entries that predate the ATAK plugin repo feature (PLAN.md Step 4).
++ * Safe to re-run: entries that already have a sha256 are skipped.
++ */
++const path = require("path");
++const fs = require("fs");
++const pluginsSvc = require("../services/plugins.service");
++
++async function main() {
++  const manifest = pluginsSvc.loadManifest();
++  let updated = 0;
++  let skippedMissingFile = 0;
++
++  for (const plugin of manifest.plugins) {
++    if (plugin.sha256) continue;
++    const filePath = path.join(pluginsSvc.PLUGINS_DIR, plugin.filename || "");
++    if (!fs.existsSync(filePath)) {
++      skippedMissingFile++;
++      continue;
++    }
++    const apkInfo = await pluginsSvc.inspectForManifest(filePath, plugin.id);
++    plugin.package_name = plugin.package_name || apkInfo.package_name;
++    plugin.version = plugin.version || apkInfo.version;
++    plugin.revision_code = plugin.revision_code != null ? plugin.revision_code : apkInfo.revision_code;
++    plugin.sha256 = apkInfo.sha256;
++    plugin.pluginApi = apkInfo.pluginApi;
++    plugin.osRequirement = apkInfo.osRequirement;
++    plugin.iconFile = apkInfo.iconFile;
++    plugin.description = plugin.description || apkInfo.appDesc || null;
++    updated++;
++    console.log(`[backfill] ${plugin.id} (${plugin.filename}): package=${apkInfo.package_name || "?"} pluginApi=${apkInfo.pluginApi || "?"}`);
++  }
++
++  if (updated > 0) {
++    pluginsSvc.saveManifest(manifest);
++  }
++  console.log(`[backfill] Done. Updated ${updated} plugin(s), skipped ${skippedMissingFile} with missing file(s).`);
++}
++
++main().catch((err) => {
++  console.error("[backfill] Failed:", err?.message || err);
++  process.exit(1);
++});
+diff --git a/scripts/run-tests.js b/scripts/run-tests.js
+index bf7a65f..aba0b88 100644
+--- a/scripts/run-tests.js
++++ b/scripts/run-tests.js
+@@ -21,6 +21,8 @@ const TEST_FILES = [
+   "takGroupControl.test.js",
+   "geofence.test.js",
+   "userRequestsOtherAgency.test.js",
++  "apkInspect.test.js",
++  "productRepo.test.js",
+ ];
+ 
+ const testsDir = path.join(__dirname, "..", "tests");
+diff --git a/server.js b/server.js
+index 2fad350..d167ff1 100644
+--- a/server.js
++++ b/server.js
+@@ -233,6 +233,10 @@ function isPublicPortalBypass(req) {
+   if (p.startsWith("/locate/") && p !== "/locate") return true;
+   // Anonymous ping API for locator share links
+   if (p.startsWith("/api/public/locate/")) return true;
++  // Device-facing ATAK plugin repo (Update Server). ATAK's HTTP client only speaks
++  // Basic Auth / Bearer / anonymous, never an Authentik cookie session — gated instead
++  // by optionalRepoBasicAuth, mounted separately below.
++  if (p === "/repo" || p.startsWith("/repo/")) return true;
+   // Tokenized access-request review (under /request-access* for Caddy public bypass)
+   if (method === "GET" && /^\/request-access\/[a-f0-9]{32,64}$/i.test(p)) return true;
+   if (method === "GET" && /^\/request-access\/[a-f0-9]{32,64}\/(data|meta)$/i.test(p)) {
+@@ -466,6 +470,12 @@ app.get("/api/plugins/:id/download", (req, res) => {
+ });
+ app.use("/api/audit-log", requirePermission("page.audit_log"), require("./routes/auditLog.routes"));
+ app.use("/api/plugins", requirePermission("page.plugin_manager"), require("./routes/plugins.routes"));
++// Public, device-facing ATAK plugin repo (Update Server). No Authentik session possible
++// here — ATAK's HTTP client only speaks Basic Auth / Bearer / anonymous. See PLAN.md.
++{
++  const repoAuth = require("./services/repoAuth.middleware");
++  app.use("/repo", repoAuth.repoRateLimit, repoAuth.optionalRepoBasicAuth, require("./routes/repo.routes"));
++}
+ app.use("/api/integrations", requirePermission("page.integrations"), require("./routes/integrations.routes"));
+ app.use("/api/ssh", requirePermission("page.integrations"), require("./routes/ssh.routes"));
+ app.use("/api/map", requireMapAccess, require("./routes/map.routes"));
+diff --git a/services/apkInspect.service.js b/services/apkInspect.service.js
+new file mode 100644
+index 0000000..8413841
+--- /dev/null
++++ b/services/apkInspect.service.js
+@@ -0,0 +1,111 @@
++/**
++ * APK inspection: SHA-256 hash + AndroidManifest.xml metadata (package name, version,
++ * ATAK plugin-api compatibility, app icon), read directly from the .apk (a zip) via
++ * app-info-parser (pure JS, no aapt/Android SDK dependency needed on the host).
++ *
++ * Mirrors what ATAK's own sideload path reads off an APK (see PLAN.md §2.2): the
++ * `plugin-api` <meta-data> value is what ATAK checks for compatibility, and `app_desc`
++ * is a plugin-supplied fallback description.
++ */
++
++const fs = require("fs");
++const path = require("path");
++const crypto = require("crypto");
++const AppInfoParser = require("app-info-parser");
++
++function sha256File(filePath) {
++  return new Promise((resolve, reject) => {
++    const hash = crypto.createHash("sha256");
++    const stream = fs.createReadStream(filePath);
++    stream.on("data", (chunk) => hash.update(chunk));
++    stream.on("end", () => resolve(hash.digest("hex")));
++    stream.on("error", reject);
++  });
++}
++
++function findMetaDataValue(metaDataList, name) {
++  if (!Array.isArray(metaDataList)) return null;
++  const entry = metaDataList.find((m) => m && m.name === name);
++  if (!entry) return null;
++  if (entry.value !== undefined && entry.value !== null && entry.value !== "") {
++    return String(entry.value);
++  }
++  return null;
++}
++
++function decodeIconBase64(iconField) {
++  if (!iconField || typeof iconField !== "string") return null;
++  const match = iconField.match(/^data:image\/(png|webp);base64,(.+)$/i);
++  if (!match) return null;
++  return { ext: match[1].toLowerCase() === "webp" ? "webp" : "png", buffer: Buffer.from(match[2], "base64") };
++}
++
++/**
++ * Inspect an APK file: hash + manifest metadata. Never throws — icon extraction and
++ * manifest parsing failures degrade gracefully so a bad/unusual APK never blocks ingest.
++ * @param {string} filePath - absolute path to the .apk
++ * @param {{ iconDestDir?: string, iconDestBaseName?: string }} [options]
++ * @returns {Promise<{
++ *   packageName: string|null, versionName: string|null, versionCode: number|null,
++ *   pluginApi: string|null, appDesc: string|null, osRequirement: number|null,
++ *   sha256: string, size: number, isPlugin: boolean, iconFile: string|null
++ * }>}
++ */
++async function inspect(filePath, options = {}) {
++  const stat = fs.statSync(filePath);
++  const sha256 = await sha256File(filePath);
++
++  const result = {
++    packageName: null,
++    versionName: null,
++    versionCode: null,
++    pluginApi: null,
++    appDesc: null,
++    osRequirement: null,
++    sha256,
++    size: stat.size,
++    isPlugin: false,
++    iconFile: null,
++  };
++
++  let manifest;
++  try {
++    const parser = new AppInfoParser(filePath);
++    manifest = await parser.parse();
++  } catch (err) {
++    console.warn("[apkInspect] Failed to parse APK manifest:", filePath, err?.message || err);
++    return result;
++  }
++
++  result.packageName = manifest.package || null;
++  result.versionName = manifest.versionName != null ? String(manifest.versionName) : null;
++  result.versionCode = manifest.versionCode != null ? parseInt(manifest.versionCode, 10) : null;
++  if (Number.isNaN(result.versionCode)) result.versionCode = null;
++
++  const minSdk = manifest.usesSdk && manifest.usesSdk.minSdkVersion;
++  result.osRequirement = minSdk != null ? parseInt(minSdk, 10) : null;
++  if (Number.isNaN(result.osRequirement)) result.osRequirement = null;
++
++  const metaData = (manifest.application && manifest.application.metaData) || [];
++  result.pluginApi = findMetaDataValue(metaData, "plugin-api");
++  result.appDesc = findMetaDataValue(metaData, "app_desc");
++  result.isPlugin = !!result.pluginApi;
++
++  if (options.iconDestDir && options.iconDestBaseName) {
++    try {
++      const decoded = decodeIconBase64(manifest.icon);
++      if (decoded) {
++        if (!fs.existsSync(options.iconDestDir)) fs.mkdirSync(options.iconDestDir, { recursive: true });
++        const iconFileName = `${options.iconDestBaseName}.${decoded.ext}`;
++        fs.writeFileSync(path.join(options.iconDestDir, iconFileName), decoded.buffer);
++        result.iconFile = iconFileName;
++      }
++    } catch (err) {
++      console.warn("[apkInspect] Icon extraction failed (non-fatal):", filePath, err?.message || err);
++    }
++  }
++
++  return result;
++}
++
++module.exports = { inspect, sha256File, findMetaDataValue, decodeIconBase64 };
+diff --git a/services/plugins.service.js b/services/plugins.service.js
+index 9024d85..5ef795f 100644
+--- a/services/plugins.service.js
++++ b/services/plugins.service.js
+@@ -12,13 +12,49 @@ const { promisify } = require("util");
+ const http2 = require("http2");
+ const { URL } = require("url");
+ const { fetch, Agent } = require("undici");
++const apkInspect = require("./apkInspect.service");
+ 
+ const pipelinePromise = promisify(pipeline);
+ 
+ const DATA_DIR = path.join(__dirname, "..", "data");
+ const PLUGINS_DIR = path.join(DATA_DIR, "plugins");
++const ICONS_DIR = path.join(PLUGINS_DIR, "icons");
+ const MANIFEST_PATH = path.join(DATA_DIR, "plugin-manifest.json");
+ 
++/**
++ * Inspect a just-ingested APK and return the fields to merge into its manifest entry.
++ * Never throws — a bad/unusual APK should never block an upload/download.
++ * @param {string} destPath - final on-disk path of the APK
++ * @param {string} id - plugin manifest id (used as the icon file base name)
++ */
++async function inspectForManifest(destPath, id) {
++  try {
++    const info = await apkInspect.inspect(destPath, { iconDestDir: ICONS_DIR, iconDestBaseName: id });
++    return {
++      package_name: info.packageName,
++      version: info.versionName,
++      revision_code: info.versionCode,
++      sha256: info.sha256,
++      pluginApi: info.pluginApi,
++      appDesc: info.appDesc,
++      osRequirement: info.osRequirement || 21,
++      iconFile: info.iconFile,
++    };
++  } catch (err) {
++    console.warn("[plugins.service] APK inspection failed (non-fatal):", destPath, err?.message || err);
++    return {
++      package_name: null,
++      version: null,
++      revision_code: null,
++      sha256: null,
++      pluginApi: null,
++      appDesc: null,
++      osRequirement: 21,
++      iconFile: null,
++    };
++  }
++}
++
+ const TAK_GOV_DEVICE_URL = "https://auth.tak.gov/auth/realms/TPC/protocol/openid-connect/auth/device";
+ const TAK_GOV_TOKEN_URL = "https://auth.tak.gov/auth/realms/TPC/protocol/openid-connect/token";
+ const TAK_GOV_CLIENT_ID = "tak-gov-eud";
+@@ -450,20 +486,25 @@ async function downloadTakGovPlugin(pluginItem) {
+     fs.renameSync(tempPath, destPath);
+     const stat = fs.statSync(destPath);
+     const id = nextPluginId(manifest.plugins);
++    const apkInfo = await inspectForManifest(destPath, id);
+     const plugin = {
+       id,
+       name: pluginItem.display_name || pluginItem.package_name || path.basename(filename, path.extname(filename)) || filename,
+-      description: pluginItem.description || null,
++      description: pluginItem.description || apkInfo.appDesc || null,
+       filename,
+       size: stat.size,
+       downloadedAt: new Date().toISOString(),
+       source: "tak.gov",
+       atakFlavor: pluginItem.product || null,
+       atakVersion: incomingAtakVersion,
+-      package_name: packageName,
++      package_name: apkInfo.package_name || packageName,
+       favorite: preservedFavorite,
+-      version: pluginItem.version || null,
+-      revision_code: pluginItem.revision_code != null ? pluginItem.revision_code : null,
++      version: apkInfo.version || pluginItem.version || null,
++      revision_code: apkInfo.revision_code != null ? apkInfo.revision_code : (pluginItem.revision_code != null ? pluginItem.revision_code : null),
++      sha256: apkInfo.sha256,
++      pluginApi: apkInfo.pluginApi,
++      osRequirement: apkInfo.osRequirement,
++      iconFile: apkInfo.iconFile,
+     };
+     manifest.plugins.push(plugin);
+     saveManifest(manifest);
+@@ -697,7 +738,7 @@ function nextPluginId(plugins) {
+  * @param {{ name?: string, source?: string, atakFlavor?: string, atakVersion?: string }} meta
+  * @returns {{ success: boolean, plugin?: object, error?: string }}
+  */
+-function addPluginFromFile(sourceFilePath, meta = {}) {
++async function addPluginFromFile(sourceFilePath, meta = {}) {
+   ensurePluginsDir();
+   if (!fs.existsSync(sourceFilePath) || !fs.statSync(sourceFilePath).isFile()) {
+     return { success: false, error: "File not found or not a file." };
+@@ -727,9 +768,11 @@ function addPluginFromFile(sourceFilePath, meta = {}) {
+ 
+   const stat = fs.statSync(destPath);
+   const id = nextPluginId(manifest.plugins);
++  const apkInfo = await inspectForManifest(destPath, id);
+   const plugin = {
+     id,
+     name: meta.name || path.basename(destFileName, ext) || destFileName,
++    description: apkInfo.appDesc || null,
+     filename: destFileName,
+     size: stat.size,
+     downloadedAt: new Date().toISOString(),
+@@ -737,6 +780,13 @@ function addPluginFromFile(sourceFilePath, meta = {}) {
+     atakFlavor: meta.atakFlavor || null,
+     atakVersion: meta.atakVersion || null,
+     favorite: false,
++    package_name: apkInfo.package_name,
++    version: apkInfo.version,
++    revision_code: apkInfo.revision_code,
++    sha256: apkInfo.sha256,
++    pluginApi: apkInfo.pluginApi,
++    osRequirement: apkInfo.osRequirement,
++    iconFile: apkInfo.iconFile,
+   };
+   manifest.plugins.push(plugin);
+   saveManifest(manifest);
+@@ -803,9 +853,11 @@ async function addPluginFromUrl(downloadUrl, meta = {}) {
+ 
+   const stat = fs.statSync(destPath);
+   const id = nextPluginId(manifest.plugins);
++  const apkInfo = await inspectForManifest(destPath, id);
+   const plugin = {
+     id,
+     name: meta.name || path.basename(safeName, path.extname(safeName)) || safeName,
++    description: apkInfo.appDesc || null,
+     filename: safeName,
+     size: stat.size,
+     downloadedAt: new Date().toISOString(),
+@@ -813,6 +865,13 @@ async function addPluginFromUrl(downloadUrl, meta = {}) {
+     atakFlavor: meta.atakFlavor || null,
+     atakVersion: meta.atakVersion || null,
+     favorite: false,
++    package_name: apkInfo.package_name,
++    version: apkInfo.version,
++    revision_code: apkInfo.revision_code,
++    sha256: apkInfo.sha256,
++    pluginApi: apkInfo.pluginApi,
++    osRequirement: apkInfo.osRequirement,
++    iconFile: apkInfo.iconFile,
+   };
+   manifest.plugins.push(plugin);
+   saveManifest(manifest);
+@@ -852,6 +911,17 @@ function getPluginFilePath(id) {
+   return fs.existsSync(filePath) && fs.statSync(filePath).isFile() ? filePath : null;
+ }
+ 
++/**
++ * Get absolute path to a plugin's extracted icon file by id, if one exists.
++ */
++function getPluginIconPath(id) {
++  const manifest = loadManifest();
++  const plugin = manifest.plugins.find((p) => p.id === id);
++  if (!plugin || !plugin.iconFile) return null;
++  const iconPath = path.join(ICONS_DIR, plugin.iconFile);
++  return fs.existsSync(iconPath) ? iconPath : null;
++}
++
+ /**
+  * Set favorite flag on a plugin.
+  * @param {string} id - plugin id
+@@ -960,6 +1030,7 @@ async function getUpdateStatus() {
+ 
+ module.exports = {
+   PLUGINS_DIR,
++  ICONS_DIR,
+   MANIFEST_PATH,
+   ensurePluginsDir,
+   getTakGovLinkState,
+@@ -970,12 +1041,16 @@ module.exports = {
+   listTakGovAvailableVersions,
+   downloadTakGovPlugin,
+   listPlugins,
++  loadManifest,
++  saveManifest,
+   addPluginFromFile,
+   addPluginFromUrl,
+   deletePlugin,
+   getPluginFilePath,
++  getPluginIconPath,
+   setPluginFavorite,
+   updatePluginMetadata,
+   updatePluginFromTakGov,
+   getUpdateStatus,
++  inspectForManifest,
+ };
+diff --git a/services/productRepo.service.js b/services/productRepo.service.js
+new file mode 100644
+index 0000000..53473af
+--- /dev/null
++++ b/services/productRepo.service.js
+@@ -0,0 +1,89 @@
++/**
++ * Turns the plugin manifest into ATAK's "Update Server" repo-index format
++ * (product.inf / product.infz). See PLAN.md §1.2-§1.3 for the protocol this implements.
++ */
++
++const archiver = require("archiver");
++const pluginsSvc = require("./plugins.service");
++const settingsSvc = require("./settings.service");
++const { getString } = require("./env");
++
++const DEFAULT_OS_REQUIREMENT = 21;
++
++/**
++ * Public base URL TAK Portal is reachable at, e.g. "https://portal.example.org".
++ * Mirrors the TAK_PORTAL_PUBLIC_URL convention used elsewhere (services/users.service.js,
++ * services/mutualAid.service.js) — settings.json takes precedence over the env var.
++ */
++function getPublicBaseUrl() {
++  const settings = settingsSvc.getSettings ? settingsSvc.getSettings() || {} : {};
++  if (settings.TAK_PORTAL_PUBLIC_URL && String(settings.TAK_PORTAL_PUBLIC_URL).trim()) {
++    return String(settings.TAK_PORTAL_PUBLIC_URL).trim().replace(/\/+$/, "");
++  }
++  const env = getString("TAK_PORTAL_PUBLIC_URL", "").trim();
++  return env.replace(/\/+$/, "");
++}
++
++function escapeField(value) {
++  if (value === null || value === undefined) return "";
++  return String(value).replace(/,/g, "\\u002c").replace(/\n/g, "\\n");
++}
++
++function isEligible(plugin) {
++  return !!(plugin.package_name && plugin.sha256 && plugin.pluginApi);
++}
++
++function buildProductInfLine(plugin, baseUrl) {
++  const appUri = `${baseUrl}/repo/apk/${plugin.id}`;
++  const iconUri = plugin.iconFile ? `${baseUrl}/repo/icon/${plugin.id}` : `${baseUrl}/repo/icon/placeholder`;
++  return [
++    "Android",
++    "plugin",
++    escapeField(plugin.package_name),
++    escapeField(plugin.name),
++    escapeField(plugin.version || "0.0.0"),
++    plugin.revision_code != null ? plugin.revision_code : 1,
++    appUri,
++    iconUri,
++    escapeField(plugin.description || plugin.name),
++    plugin.sha256 || "",
++    plugin.osRequirement || DEFAULT_OS_REQUIREMENT,
++    escapeField(plugin.pluginApi || ""),
++    plugin.size || "",
++  ].join(",");
++}
++
++/**
++ * @returns {{ text: string, eligibleCount: number, totalCount: number }}
++ */
++function buildProductInf() {
++  const manifest = pluginsSvc.loadManifest();
++  const baseUrl = getPublicBaseUrl();
++  const plugins = manifest.plugins || [];
++  const eligible = plugins.filter(isEligible);
++  const skipped = plugins.length - eligible.length;
++  if (skipped > 0) {
++    console.warn(`[productRepo] Skipping ${skipped} plugin(s) missing required metadata (package_name/sha256/pluginApi) — run scripts/backfill-plugin-metadata.js`);
++  }
++  if (!baseUrl) {
++    console.warn("[productRepo] TAK_PORTAL_PUBLIC_URL is not set — appUri/iconUri in product.inf will be relative and ATAK will likely fail to resolve them.");
++  }
++  const lines = eligible.map((p) => buildProductInfLine(p, baseUrl));
++  return { text: lines.length ? lines.join("\n") + "\n" : "", eligibleCount: eligible.length, totalCount: plugins.length };
++}
++
++function streamProductInfz(res) {
++  res.setHeader("Content-Type", "application/zip");
++  res.setHeader("Content-Disposition", 'attachment; filename="product.infz"');
++  const archive = archiver("zip", { zlib: { level: 9 } });
++  archive.on("error", (err) => {
++    console.error("[productRepo] archiver error:", err?.message || err);
++    if (!res.headersSent) res.status(500);
++    res.end();
++  });
++  archive.pipe(res);
++  archive.append(buildProductInf().text, { name: "product.inf" });
++  archive.finalize();
++}
++
++module.exports = { getPublicBaseUrl, buildProductInf, streamProductInfz, isEligible };
+diff --git a/services/repoAuth.middleware.js b/services/repoAuth.middleware.js
+new file mode 100644
+index 0000000..a8f564c
+--- /dev/null
++++ b/services/repoAuth.middleware.js
+@@ -0,0 +1,109 @@
++/**
++ * Optional HTTP Basic Auth gate for the device-facing /repo/* routes (PLAN.md §Step 9).
++ * ATAK's update-server client only speaks Basic Auth / Bearer / anonymous — never a cookie
++ * session — so this is deliberately separate from the Authentik-backed portalAuth gate.
++ *
++ * Password is hashed with Node's built-in crypto.scrypt (no native dependency needed,
++ * consistent with why app-info-parser was chosen over shelling out to aapt).
++ */
++const crypto = require("crypto");
++const settingsSvc = require("./settings.service");
++
++const SCRYPT_KEYLEN = 64;
++
++function hashPassword(password) {
++  const salt = crypto.randomBytes(16).toString("hex");
++  const derived = crypto.scryptSync(String(password), salt, SCRYPT_KEYLEN);
++  return `${salt}:${derived.toString("hex")}`;
++}
++
++function verifyPassword(password, stored) {
++  if (!stored || typeof stored !== "string" || !stored.includes(":")) return false;
++  const [salt, hashHex] = stored.split(":");
++  try {
++    const derived = crypto.scryptSync(String(password || ""), salt, SCRYPT_KEYLEN);
++    const expected = Buffer.from(hashHex, "hex");
++    if (derived.length !== expected.length) return false;
++    return crypto.timingSafeEqual(derived, expected);
++  } catch (_) {
++    return false;
++  }
++}
++
++function constantTimeStringEqual(a, b) {
++  const bufA = Buffer.from(String(a || ""));
++  const bufB = Buffer.from(String(b || ""));
++  if (bufA.length !== bufB.length) {
++    // Still run a comparison so the elapsed time doesn't obviously vary by length alone.
++    crypto.timingSafeEqual(bufA, bufA);
++    return false;
++  }
++  return crypto.timingSafeEqual(bufA, bufB);
++}
++
++function unauthorized(res) {
++  res.setHeader("WWW-Authenticate", 'Basic realm="TAK Portal Plugin Repo"');
++  return res.status(401).end();
++}
++
++function optionalRepoBasicAuth(req, res, next) {
++  const cfg = settingsSvc.getSettings();
++  if (String(cfg.PLUGIN_REPO_ENABLED).toLowerCase() === "false") {
++    return res.status(404).end();
++  }
++  if (String(cfg.PLUGIN_REPO_BASIC_AUTH_ENABLED).toLowerCase() !== "true") {
++    return next();
++  }
++
++  const header = req.headers.authorization || "";
++  const [scheme, encoded] = header.split(" ");
++  if (scheme !== "Basic" || !encoded) {
++    return unauthorized(res);
++  }
++  let user = "";
++  let pass = "";
++  try {
++    const decoded = Buffer.from(encoded, "base64").toString("utf8");
++    const idx = decoded.indexOf(":");
++    user = idx >= 0 ? decoded.slice(0, idx) : decoded;
++    pass = idx >= 0 ? decoded.slice(idx + 1) : "";
++  } catch (_) {
++    return unauthorized(res);
++  }
++
++  const userOk = constantTimeStringEqual(user, cfg.PLUGIN_REPO_BASIC_AUTH_USER || "");
++  const passOk = verifyPassword(pass, cfg.PLUGIN_REPO_BASIC_AUTH_PASS_HASH || "");
++  if (!userOk || !passOk) {
++    return unauthorized(res);
++  }
++  next();
++}
++
++// Light per-IP rate limit. TAK Portal has no app-wide rate limiter today, and /repo is its
++// first surface reachable without an Authentik session, so it gets its own (PLAN.md Step 14).
++const RATE_LIMIT_WINDOW_MS = 60 * 1000;
++const RATE_LIMIT_MAX = 60;
++const rateLimitHits = new Map(); // ip -> { count, windowStart }
++
++function repoRateLimit(req, res, next) {
++  const ip = req.ip || "unknown";
++  const now = Date.now();
++  if (rateLimitHits.size > 10000) {
++    for (const [key, val] of rateLimitHits) {
++      if (now - val.windowStart >= RATE_LIMIT_WINDOW_MS) rateLimitHits.delete(key);
++    }
++  }
++  const entry = rateLimitHits.get(ip);
++  if (!entry || now - entry.windowStart >= RATE_LIMIT_WINDOW_MS) {
++    rateLimitHits.set(ip, { count: 1, windowStart: now });
++    return next();
++  }
++  entry.count++;
++  if (entry.count > RATE_LIMIT_MAX) {
++    res.setHeader("Retry-After", Math.ceil((RATE_LIMIT_WINDOW_MS - (now - entry.windowStart)) / 1000));
++    return res.status(429).end();
++  }
++  next();
++}
++
++module.exports = { optionalRepoBasicAuth, hashPassword, verifyPassword, repoRateLimit };
+diff --git a/settings.example.json b/settings.example.json
+index b97a2e8..9863657 100644
+--- a/settings.example.json
++++ b/settings.example.json
+@@ -10,6 +10,10 @@
+   "PORTAL_AUTH_REQUIRED_GROUP": "",
+   "AUTHENTIK_PUBLIC_URL": "",
+   "TAK_PORTAL_PUBLIC_URL": "",
++  "PLUGIN_REPO_ENABLED": "true",
++  "PLUGIN_REPO_BASIC_AUTH_ENABLED": "false",
++  "PLUGIN_REPO_BASIC_AUTH_USER": "",
++  "PLUGIN_REPO_BASIC_AUTH_PASS_HASH": "",
+   "TAK_URL": "https://your-tak-server:8443/Marti",
+   "TAK_API_P12_PATH": "./certs/webadmin.p12",
+   "TAK_API_P12_PASSPHRASE": "atakatak",
+diff --git a/tests/apkInspect.test.js b/tests/apkInspect.test.js
+new file mode 100644
+index 0000000..6c950dc
+--- /dev/null
++++ b/tests/apkInspect.test.js
+@@ -0,0 +1,54 @@
++const assert = require("assert");
++const fs = require("fs");
++const os = require("os");
++const path = require("path");
++const apkInspect = require("../services/apkInspect.service");
++
++// findMetaDataValue: pulls the plugin-api / app_desc values ATAK itself reads off the APK.
++assert.strictEqual(
++  apkInspect.findMetaDataValue([{ name: "plugin-api", value: "4.5.0" }, { name: "app_desc", value: "Hi" }], "plugin-api"),
++  "4.5.0"
++);
++assert.strictEqual(apkInspect.findMetaDataValue([{ name: "other", value: "x" }], "plugin-api"), null);
++assert.strictEqual(apkInspect.findMetaDataValue(null, "plugin-api"), null);
++assert.strictEqual(apkInspect.findMetaDataValue([{ name: "plugin-api", value: "" }], "plugin-api"), null);
++
++// decodeIconBase64: only accepts a data: URI, returns null for anything else without throwing.
++assert.strictEqual(apkInspect.decodeIconBase64(null), null);
++assert.strictEqual(apkInspect.decodeIconBase64("not-a-data-uri"), null);
++const decoded = apkInspect.decodeIconBase64("data:image/png;base64," + Buffer.from("hello").toString("base64"));
++assert.ok(decoded);
++assert.strictEqual(decoded.ext, "png");
++assert.strictEqual(decoded.buffer.toString("utf8"), "hello");
++
++// sha256File: streams the file rather than buffering it fully, matches Node's own crypto result.
++(async () => {
++  const tmp = path.join(os.tmpdir(), `apkinspect-test-${Date.now()}.bin`);
++  fs.writeFileSync(tmp, "the quick brown fox");
++  try {
++    const hash = await apkInspect.sha256File(tmp);
++    const crypto = require("crypto");
++    const expected = crypto.createHash("sha256").update("the quick brown fox").digest("hex");
++    assert.strictEqual(hash, expected);
++  } finally {
++    fs.unlinkSync(tmp);
++  }
++
++  // inspect() on a file that isn't a valid APK/zip must degrade gracefully, not throw.
++  const badApk = path.join(os.tmpdir(), `apkinspect-test-${Date.now()}.apk`);
++  fs.writeFileSync(badApk, "not a zip file");
++  try {
++    const info = await apkInspect.inspect(badApk);
++    assert.strictEqual(info.packageName, null);
++    assert.strictEqual(info.isPlugin, false);
++    assert.strictEqual(typeof info.sha256, "string");
++    assert.strictEqual(info.sha256.length, 64);
++  } finally {
++    fs.unlinkSync(badApk);
++  }
++
++  console.log("apkInspect.test.js OK");
++})().catch((err) => {
++  console.error(err);
++  process.exit(1);
++});
+diff --git a/tests/productRepo.test.js b/tests/productRepo.test.js
+new file mode 100644
+index 0000000..8267067
+--- /dev/null
++++ b/tests/productRepo.test.js
+@@ -0,0 +1,82 @@
++const assert = require("assert");
++const pluginsSvc = require("../services/plugins.service");
++const productRepo = require("../services/productRepo.service");
++
++// Stub loadManifest so this test never touches the real data/plugin-manifest.json.
++const originalLoadManifest = pluginsSvc.loadManifest;
++function withManifest(plugins, fn) {
++  pluginsSvc.loadManifest = () => ({ takGovLink: { linked: false }, plugins });
++  try {
++    fn();
++  } finally {
++    pluginsSvc.loadManifest = originalLoadManifest;
++  }
++}
++
++// Empty manifest never throws, returns "".
++withManifest([], () => {
++  const { text, eligibleCount, totalCount } = productRepo.buildProductInf();
++  assert.strictEqual(text, "");
++  assert.strictEqual(eligibleCount, 0);
++  assert.strictEqual(totalCount, 0);
++});
++
++// 2 complete + 1 incomplete (missing pluginApi) -> exactly 2 emitted lines, 13 fields each,
++// incomplete one skipped, comma/newline in description escaped.
++withManifest(
++  [
++    {
++      id: "plugin-1",
++      package_name: "com.example.one",
++      name: "Plugin One",
++      version: "1.0.0",
++      revision_code: 3,
++      description: "Has a, comma\nand a newline",
++      sha256: "a".repeat(64),
++      osRequirement: 21,
++      pluginApi: "4.5.0",
++      size: 1024,
++      iconFile: "plugin-1.png",
++    },
++    {
++      id: "plugin-2",
++      package_name: "com.example.two",
++      name: "Plugin Two",
++      version: "2.0.0",
++      revision_code: 1,
++      description: "Simple",
++      sha256: "b".repeat(64),
++      osRequirement: 24,
++      pluginApi: "4.6.0",
++      size: 2048,
++      iconFile: null,
++    },
++    {
++      id: "plugin-3",
++      package_name: "com.example.three",
++      name: "Plugin Three (incomplete)",
++      version: "1.0.0",
++      revision_code: 1,
++      sha256: "c".repeat(64),
++      pluginApi: null, // missing -> ineligible
++      size: 512,
++    },
++  ],
++  () => {
++    const { text, eligibleCount, totalCount } = productRepo.buildProductInf();
++    assert.strictEqual(totalCount, 3);
++    assert.strictEqual(eligibleCount, 2);
++    const lines = text.trim().split("\n");
++    assert.strictEqual(lines.length, 2);
++    for (const line of lines) {
++      assert.strictEqual(line.split(",").length, 13, `expected 13 fields in: ${line}`);
++    }
++    assert.ok(lines[0].startsWith("Android,plugin,com.example.one,Plugin One,1.0.0,3,"));
++    assert.ok(lines[0].includes("Has a\\u002c comma\\nand a newline"));
++    assert.ok(lines[0].includes("/repo/apk/plugin-1"));
++    assert.ok(lines[0].includes("/repo/icon/plugin-1"));
++    assert.ok(lines[1].includes("/repo/icon/placeholder"), "plugin without iconFile should use placeholder icon URL");
++  }
++);
++
++console.log("productRepo.test.js OK");
+diff --git a/views/plugin-manager.ejs b/views/plugin-manager.ejs
+index 428b2e6..950fe2e 100644
+--- a/views/plugin-manager.ejs
++++ b/views/plugin-manager.ejs
+@@ -105,6 +105,45 @@
+       <div id="addPluginMsg" class="msg"></div>
+     </div>
+   </details>
++
++  <!-- ATAK Update Server: serves downloaded/uploaded plugins directly to ATAK devices via
++       Settings -> TAK Package Mgmt Preferences -> Remote Repository Configuration -->
++  <details class="card settings-section" style="margin-top: 24px;">
++    <summary class="settings-summary" style="cursor: pointer; padding: 4px 0;">ATAK Update Server</summary>
++    <div class="settings-body" style="margin-top: 12px;">
++      <p class="muted" style="margin-top: 4px;">
++        Point ATAK devices at the URL below (Settings &rarr; TAK Package Mgmt Preferences &rarr;
++        Remote Repository Configuration &rarr; Update Server URL) to install/update these plugins
++        without a separate distribution server.
++      </p>
++      <div class="row" style="align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px;">
++        <code id="repoUrlDisplay" style="padding: 8px 12px; background: var(--bg); border-radius: 6px;">&mdash;</code>
++        <span id="repoEligibleCount" class="muted"></span>
++      </div>
++      <div class="row" style="gap: 24px; flex-wrap: wrap; margin-top: 16px;">
++        <label class="row" style="align-items: center; gap: 8px;">
++          <input type="checkbox" id="repoEnabledToggle" />
++          Enable ATAK Update Server
++        </label>
++        <label class="row" style="align-items: center; gap: 8px;">
++          <input type="checkbox" id="repoBasicAuthToggle" />
++          Require HTTP Basic Auth
++        </label>
++      </div>
++      <div id="repoBasicAuthFields" style="display: none; margin-top: 12px;">
++        <div class="row" style="flex-wrap: wrap; gap: 16px;">
++          <label>Username
++            <input type="text" id="repoBasicAuthUser" style="width: 100%;" />
++          </label>
++          <label>Password <span id="repoPasswordSetHint" class="muted" style="display: none;">(already set &mdash; leave blank to keep)</span>
++            <input type="password" id="repoBasicAuthPassword" autocomplete="new-password" style="width: 100%;" />
++          </label>
++        </div>
++      </div>
++      <button class="btn" type="button" id="saveRepoSettingsBtn" style="margin-top: 12px;">Save</button>
++      <div id="repoSettingsMsg" class="msg"></div>
++    </div>
++  </details>
+ </main>
+ 
+ <style>
+@@ -761,5 +800,79 @@
+   downloadedPluginsCache = initialPlugins;
+   renderPluginCards(initialPlugins);
+   loadState();
++
++  // --- ATAK Update Server panel ---
++  const repoUrlDisplay = document.getElementById("repoUrlDisplay");
++  const repoEligibleCount = document.getElementById("repoEligibleCount");
++  const repoEnabledToggle = document.getElementById("repoEnabledToggle");
++  const repoBasicAuthToggle = document.getElementById("repoBasicAuthToggle");
++  const repoBasicAuthFields = document.getElementById("repoBasicAuthFields");
++  const repoBasicAuthUser = document.getElementById("repoBasicAuthUser");
++  const repoBasicAuthPassword = document.getElementById("repoBasicAuthPassword");
++  const repoPasswordSetHint = document.getElementById("repoPasswordSetHint");
++  const saveRepoSettingsBtn = document.getElementById("saveRepoSettingsBtn");
++  const repoSettingsMsg = document.getElementById("repoSettingsMsg");
++
++  function setRepoSettingsMsg(text, ok) {
++    if (!repoSettingsMsg) return;
++    repoSettingsMsg.textContent = text || "";
++    repoSettingsMsg.className = "msg" + (text ? (ok ? " ok" : " error") : "");
++  }
++
++  if (repoBasicAuthToggle) {
++    repoBasicAuthToggle.addEventListener("change", function () {
++      if (repoBasicAuthFields) repoBasicAuthFields.style.display = repoBasicAuthToggle.checked ? "block" : "none";
++    });
++  }
++
++  async function loadRepoSettings() {
++    try {
++      const res = await fetch("/api/plugins/repo-settings");
++      const data = await res.json();
++      if (!res.ok) throw new Error(data.error || "Failed to load repo settings");
++      if (repoUrlDisplay) repoUrlDisplay.textContent = data.repoUrl || "—";
++      if (repoEligibleCount) {
++        repoEligibleCount.textContent = data.totalCount
++          ? data.eligibleCount + " of " + data.totalCount + " plugin(s) currently visible to ATAK devices"
++          : "No plugins uploaded yet.";
++      }
++      if (repoEnabledToggle) repoEnabledToggle.checked = !!data.enabled;
++      if (repoBasicAuthToggle) repoBasicAuthToggle.checked = !!data.basicAuthEnabled;
++      if (repoBasicAuthFields) repoBasicAuthFields.style.display = data.basicAuthEnabled ? "block" : "none";
++      if (repoBasicAuthUser) repoBasicAuthUser.value = data.basicAuthUser || "";
++      if (repoPasswordSetHint) repoPasswordSetHint.style.display = data.hasBasicAuthPassword ? "inline" : "none";
++    } catch (err) {
++      setRepoSettingsMsg(err.message || "Failed to load repo settings", false);
++    }
++  }
++
++  if (saveRepoSettingsBtn) {
++    saveRepoSettingsBtn.addEventListener("click", async function () {
++      setRepoSettingsMsg("Saving…", true);
++      try {
++        const body = {
++          enabled: !!(repoEnabledToggle && repoEnabledToggle.checked),
++          basicAuthEnabled: !!(repoBasicAuthToggle && repoBasicAuthToggle.checked),
++          basicAuthUser: (repoBasicAuthUser && repoBasicAuthUser.value || "").trim(),
++        };
++        const pw = (repoBasicAuthPassword && repoBasicAuthPassword.value) || "";
++        if (pw) body.basicAuthPassword = pw;
++        const res = await fetch("/api/plugins/repo-settings", {
++          method: "POST",
++          headers: { "Content-Type": "application/json" },
++          body: JSON.stringify(body),
++        });
++        const data = await res.json();
++        if (!res.ok) throw new Error(data.error || "Save failed");
++        if (repoBasicAuthPassword) repoBasicAuthPassword.value = "";
++        setRepoSettingsMsg("Saved.", true);
++        loadRepoSettings();
++      } catch (err) {
++        setRepoSettingsMsg(err.message || "Save failed", false);
++      }
++    });
++  }
++
++  loadRepoSettings();
+ })();
+ </script>
+-- 
+2.55.0.windows.2
+
