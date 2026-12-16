@@ -1,0 +1,1145 @@
+From 736d8468e56d472f8f2902ea0dbc0239b9ae7d58 Mon Sep 17 00:00:00 2001
+From: jpat-12 <jpat-12@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 15:52:55 +0000
+Subject: [PATCH] Require authentication on the ATAK plugin repo by default
+
+The device-facing /repo/* routes now require credentials unless an
+admin explicitly chooses anonymous access.
+
+- services/repoAuth.middleware.js: new PLUGIN_REPO_AUTH_MODE setting.
+  "credentials" (default; an empty or unknown value also means this)
+  accepts per-device tokens (Bearer, or Basic with the token as the
+  password) and the optional shared Basic Auth login, and refuses every
+  request when none is configured. "portal" keeps /repo behind the
+  normal Authentik session gate and refuses if portal auth is off.
+  "anonymous" is an explicit opt-in.
+- Per-device tokens: 256-bit random, shown once, stored as SHA-256
+  hashes in PLUGIN_REPO_DEVICE_TOKENS; create/revoke from Plugin
+  Manager (POST/DELETE /api/plugins/repo-tokens), both audit-logged.
+- SHA-256 checks: product.inf only lists plugins with a well-formed
+  SHA-256, and /repo/apk/:id re-verifies the file on disk against it
+  (cached by size+mtime) and refuses with 409 on mismatch.
+  backfill-plugin-metadata.js gains --rehash for deliberate replacements.
+- Plugin Manager panel: device-access selector with a confirmation and
+  warning for anonymous mode, token list, create/revoke.
+- docs: access modes, the risk of anonymous mode, the upgrade note for
+  deployments that relied on the old anonymous default, SHA-256 checks.
+- tests/repoAuth.test.js, more productRepo tests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CUNViB9CiJAixFffsAWHEu
+---
+ CHANGELOG.md                        |   2 +-
+ docs/atak-plugin-repo.md            |  69 ++++++++--
+ docs/caddy.md                       |   9 +-
+ routes/plugins.routes.js            |  79 +++++++++--
+ routes/repo.routes.js               |  32 +++--
+ scripts/backfill-plugin-metadata.js |  13 +-
+ scripts/run-tests.js                |   1 +
+ server.js                           |  15 +--
+ services/productRepo.service.js     |  42 +++++-
+ services/repoAuth.middleware.js     | 196 ++++++++++++++++++++++++----
+ settings.example.json               |   2 +
+ tests/productRepo.test.js           |  41 +++++-
+ tests/repoAuth.test.js              | 115 ++++++++++++++++
+ views/plugin-manager.ejs            | 149 +++++++++++++++++++--
+ 14 files changed, 682 insertions(+), 83 deletions(-)
+ create mode 100644 tests/repoAuth.test.js
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index b625a048..ec005b4d 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -13,7 +13,7 @@ Planned features can be accessed [here](docs/roadmap.md)
+ ## Version History
+ 
+ ### Unreleased
+-🎉 `New Feature` - Plugin Manager - Plugins can now be served directly to ATAK devices via ATAK's built-in Update Server feature (Settings → TAK Package Mgmt Preferences → Remote Repository Configuration), with optional HTTP Basic Auth. See [docs/atak-plugin-repo.md](docs/atak-plugin-repo.md).
++🎉 `New Feature` - Plugin Manager - Plugins can now be served directly to ATAK devices via ATAK's built-in Update Server feature (Settings → TAK Package Mgmt Preferences → Remote Repository Configuration). Devices must authenticate with a per-device token or a shared login by default; anonymous access is an explicit opt-in. Each APK is checked against its published SHA-256 before it is served. See [docs/atak-plugin-repo.md](docs/atak-plugin-repo.md).
+ 
+ ### v1.3.58 - 7/31/26
+ 🐛 `Bug Fix` - Fixes issue with overlapping text on mutual aid packets in the role/team sections.
+diff --git a/docs/atak-plugin-repo.md b/docs/atak-plugin-repo.md
+index cc2a66a0..1187fa16 100644
+--- a/docs/atak-plugin-repo.md
++++ b/docs/atak-plugin-repo.md
+@@ -13,20 +13,61 @@ separate distribution server.
+    - A plugin only becomes visible once TAK Portal has extracted its package name, SHA-256 hash,
+      and ATAK plugin-api version from the APK itself. This happens automatically at
+      upload/download time. If a plugin isn't showing up, see Troubleshooting below.
+-3. Make sure **Enable ATAK Update Server** is checked, then click **Save**.
+-4. (Optional) Check **Require HTTP Basic Auth** and set a username/password if you want to
+-   restrict who can pull plugins from this URL — useful if TAK Portal is reachable from outside
+-   a trusted network. Leave it off if your deployment is already VPN/network-restricted.
+-5. Copy the repo URL shown (e.g. `https://portal.example.org/repo/`).
++3. Make sure **Enable ATAK Update Server** is checked.
++4. Choose **Device access**. The default, **Require a device token or login**, is the right
++   choice for almost every deployment:
++   - Click **Create token** once per device (or per team), give it a label, and copy the token
++     shown. It is displayed only once; TAK Portal stores only a hash of it. Revoke a token from
++     the same list if a device is lost or retired.
++   - Optionally, also tick **Also accept a shared HTTP Basic Auth login** and set a username and
++     password. A shared login is easier to hand out but cannot be revoked for one device alone.
++   - Until at least one token or login exists, every device request is refused.
++5. Click **Save**, then copy the repo URL shown (e.g. `https://portal.example.org/repo/`).
++
++## Device access modes
++
++| Mode | Setting value | Who can list and download plugins |
++|---|---|---|
++| Require a device token or login (default) | `credentials` | Requests with a valid device token (`Authorization: Bearer <token>`, or Basic Auth with any username and the token as the password) or the shared Basic Auth login. |
++| Require a TAK Portal (Authentik) session | `portal` | Requests that pass TAK Portal's normal Authentik forward-auth. ATAK's own update client cannot sign in to Authentik, so this only works if devices reach TAK Portal through something that supplies that session. Requires `PORTAL_AUTH_ENABLED`; with it off, every request is refused. Remove `/repo/*` from the Caddy `@public` list in this mode. |
++| Anonymous (not recommended) | `anonymous` | **Anyone who can reach the URL.** |
++
++The mode is stored as `PLUGIN_REPO_AUTH_MODE` in `settings.json`; an empty or unknown value
++means `credentials`. Device tokens are stored as SHA-256 hashes in `PLUGIN_REPO_DEVICE_TOKENS`.
++
++### Anonymous access is a risk
++
++Anonymous mode publishes every plugin in Plugin Manager, plus the list of what your
++organization runs, to anyone who finds the URL. Plugins pulled from TAK.gov are licensed to
++your organization and may not be redistributable. Only choose anonymous on a network that is
++already access-controlled (VPN, isolated LAN), and switch back once you no longer need it.
++
++### Upgrading from an earlier build of this feature
++
++Earlier builds served `/repo/*` anonymously unless Basic Auth was switched on. After this
++update the repo requires credentials by default: devices that synced anonymously will get a
++login prompt and stop syncing until you create a device token (or shared login) and enter it
++on the device. If you had Basic Auth on, it keeps working unchanged.
++
++## SHA-256 checks
++
++Every APK's SHA-256 is computed when it is uploaded or downloaded and published in
++`product.inf`, so ATAK can tell whether its cached copy is current. Before TAK Portal serves
++an APK at `/repo/apk/:id`, it checks that the file on disk still matches that published hash
++(re-hashing only when the file's size or modification time changes). If it does not match,
++for example because the file was replaced or corrupted after upload, the download is refused
++with `409` and an error is logged. Plugins without a valid SHA-256 are left out of
++`product.inf` entirely.
+ 
+ ## On the ATAK device
+ 
+ 1. Open ATAK.
+ 2. Go to **Settings → TAK Package Mgmt Preferences → Remote Repository Configuration**.
+ 3. Enable **Update Server**.
+-4. Set **Update Server URL** to the URL from step 5 above.
+-5. If you enabled Basic Auth, ATAK will prompt for the username/password the first time it
+-   syncs.
++4. Set **Update Server URL** to the repo URL from Setup step 5.
++5. ATAK prompts for a username and password the first time it syncs. For a device token,
++   enter any username (for example the device label) and paste the token as the password. For
++   the shared login, enter that username and password.
+ 6. Trigger a manual sync (or wait for Auto Sync). Plugins should appear in ATAK's plugin list
+    with the correct name, icon, and version, ready to install.
+ 
+@@ -49,6 +90,13 @@ time they sync.
+ - **A device keeps re-downloading the same APK instead of using its cached copy.** This usually
+   means the published SHA-256 doesn't match the actual file, most often from a manifest entry
+   that predates this feature. Re-run the backfill script above.
++- **A plugin is listed but the download fails (HTTP 409).** The APK on disk no longer matches
++  the SHA-256 recorded when it was added (the server log names the plugin). Re-upload the
++  plugin, or, if you replaced the file on purpose and have checked it, run
++  `node scripts/backfill-plugin-metadata.js --rehash`.
++- **Devices keep asking for a login, or get HTTP 401.** Check the token was copied in full as
++  the password, that it has not been revoked, and that device access is set to "Require a
++  device token or login".
+ - **Using the documented Caddy config and devices get an HTML login page instead of the plugin
+   list.** Your `@public` path allowlist in the Caddyfile needs `/repo/*` added — see
+   [docs/caddy.md](caddy.md). ATAK's HTTP client cannot follow an Authentik SSO redirect.
+@@ -58,5 +106,6 @@ time they sync.
+ See [PLAN.md](../PLAN.md) in the design-doc repo for the full protocol reference (reverse
+ engineered from the ATAK-CIV SDK) and implementation notes. In short: `/repo/product.infz` is a
+ ZIP built on the fly from the plugin manifest, `/repo/apk/:id` and `/repo/icon/:id` stream the
+-underlying files, and these routes are deliberately reachable without an Authentik session — the
+-ATAK client only ever speaks HTTP Basic Auth, Bearer, or anonymous.
++underlying files. By default these routes sit outside the Authentik session gate and are
++protected by `services/repoAuth.middleware.js` instead, because the ATAK client only ever
++speaks HTTP Basic Auth or Bearer.
+diff --git a/docs/caddy.md b/docs/caddy.md
+index 011618e4..ea37202c 100644
+--- a/docs/caddy.md
++++ b/docs/caddy.md
+@@ -18,10 +18,11 @@ takportal.your-domain-here.com {  # Your TAK Portal DNS Address
+         reverse_proxy /outpost.goauthentik.io/* http://192.168.1.100:9000  # Your Authentik Internal IP Address and Port
+ 
+         # Public paths that do NOT require authentication
+-        # /repo/* is the ATAK plugin Update Server (see docs/atak-plugin-repo.md) — ATAK's
+-        # own HTTP client only speaks Basic Auth / Bearer / anonymous, never Authentik SSO,
+-        # so it must stay outside forward_auth or devices will get an HTML login page
+-        # instead of product.infz.
++        # /repo/* is the ATAK plugin Update Server (see docs/atak-plugin-repo.md). ATAK's
++        # own HTTP client only speaks Basic Auth / Bearer, never Authentik SSO, so it stays
++        # outside forward_auth; TAK Portal itself requires a device token or login on it
++        # by default. Leave /repo/* out of this list if you set the repo's device access to
++        # "TAK Portal (Authentik) session".
+         @public {
+             path /request-access* /lookup* /locate/* /styles.css /favicon.ico /branding/* /public/* /repo/*
+         }
+diff --git a/routes/plugins.routes.js b/routes/plugins.routes.js
+index 02f97baf..adc2a6cf 100644
+--- a/routes/plugins.routes.js
++++ b/routes/plugins.routes.js
+@@ -388,9 +388,21 @@ router.get("/:id/download", (req, res) => {
+   }
+ });
+ 
++function repoAuditEvent(req, action, details) {
++  auditSvc.logEvent({
++    actor: req.authentikUser,
++    request: { method: req.method, path: req.originalUrl || req.path, ip: req.ip },
++    action,
++    targetType: "plugin_manager",
++    targetId: null,
++    details,
++  });
++}
++
+ /**
+  * GET /api/plugins/repo-settings
+  * Current ATAK Update Server repo settings + eligible/total plugin count.
++ * Never returns password or token hashes.
+  */
+ router.get("/repo-settings", (req, res) => {
+   try {
+@@ -398,9 +410,11 @@ router.get("/repo-settings", (req, res) => {
+     const { eligibleCount, totalCount } = productRepo.buildProductInf();
+     res.json({
+       enabled: String(cfg.PLUGIN_REPO_ENABLED).toLowerCase() !== "false",
++      authMode: repoAuth.getAuthMode(cfg),
+       basicAuthEnabled: String(cfg.PLUGIN_REPO_BASIC_AUTH_ENABLED).toLowerCase() === "true",
+       basicAuthUser: cfg.PLUGIN_REPO_BASIC_AUTH_USER || "",
+       hasBasicAuthPassword: !!cfg.PLUGIN_REPO_BASIC_AUTH_PASS_HASH,
++      deviceTokens: repoAuth.publicTokenList(cfg),
+       repoUrl: `${productRepo.getPublicBaseUrl()}/repo/`,
+       eligibleCount,
+       totalCount,
+@@ -412,28 +426,34 @@ router.get("/repo-settings", (req, res) => {
+ 
+ /**
+  * POST /api/plugins/repo-settings
+- * Body: { enabled?, basicAuthEnabled?, basicAuthUser?, basicAuthPassword? }
++ * Body: { enabled?, authMode?, basicAuthEnabled?, basicAuthUser?, basicAuthPassword? }
+  * basicAuthPassword is write-only: only hashed+stored when provided non-empty.
+  */
+ router.post("/repo-settings", (req, res) => {
+   try {
+-    const { enabled, basicAuthEnabled, basicAuthUser, basicAuthPassword } = req.body || {};
++    const { enabled, authMode, basicAuthEnabled, basicAuthUser, basicAuthPassword } = req.body || {};
+     const patch = {};
+     if (typeof enabled === "boolean") patch.PLUGIN_REPO_ENABLED = String(enabled);
++    if (authMode !== undefined) {
++      if (!repoAuth.AUTH_MODES.includes(authMode)) {
++        return res.status(400).json({ error: `authMode must be one of: ${repoAuth.AUTH_MODES.join(", ")}` });
++      }
++      patch.PLUGIN_REPO_AUTH_MODE = authMode;
++    }
+     if (typeof basicAuthEnabled === "boolean") patch.PLUGIN_REPO_BASIC_AUTH_ENABLED = String(basicAuthEnabled);
+     if (typeof basicAuthUser === "string") patch.PLUGIN_REPO_BASIC_AUTH_USER = basicAuthUser.trim();
+     if (typeof basicAuthPassword === "string" && basicAuthPassword.length > 0) {
+       patch.PLUGIN_REPO_BASIC_AUTH_PASS_HASH = repoAuth.hashPassword(basicAuthPassword);
+     }
++    const previousMode = repoAuth.getAuthMode(settingsSvc.getSettings());
+     settingsSvc.updateSettings(patch);
+-    const auditUser = req.authentikUser;
+-    auditSvc.logEvent({
+-      actor: auditUser,
+-      request: { method: req.method, path: req.originalUrl || req.path, ip: req.ip },
+-      action: "PLUGIN_REPO_SETTINGS_UPDATED",
+-      targetType: "plugin_manager",
+-      targetId: null,
+-      details: { enabled, basicAuthEnabled, basicAuthUserChanged: typeof basicAuthUser === "string", passwordChanged: !!basicAuthPassword },
++    repoAuditEvent(req, "PLUGIN_REPO_SETTINGS_UPDATED", {
++      enabled,
++      authMode: patch.PLUGIN_REPO_AUTH_MODE,
++      previousAuthMode: previousMode,
++      basicAuthEnabled,
++      basicAuthUserChanged: typeof basicAuthUser === "string",
++      passwordChanged: !!basicAuthPassword,
+     });
+     res.json({ success: true });
+   } catch (err) {
+@@ -441,4 +461,43 @@ router.post("/repo-settings", (req, res) => {
+   }
+ });
+ 
++/**
++ * POST /api/plugins/repo-tokens
++ * Body: { label }. Creates a per-device token for the ATAK Update Server. The plaintext token
++ * is returned once in this response and never again (only its SHA-256 hash is stored).
++ */
++router.post("/repo-tokens", (req, res) => {
++  try {
++    const label = req.body && typeof req.body.label === "string" ? req.body.label : "";
++    const { token, record } = repoAuth.createDeviceToken(label);
++    const cfg = settingsSvc.getSettings();
++    const tokens = repoAuth.getDeviceTokens(cfg).concat([record]);
++    settingsSvc.updateSettings({ PLUGIN_REPO_DEVICE_TOKENS: tokens });
++    repoAuditEvent(req, "PLUGIN_REPO_TOKEN_CREATED", { tokenId: record.id, label: record.label });
++    res.json({ success: true, token, id: record.id, label: record.label, createdAt: record.createdAt });
++  } catch (err) {
++    res.status(500).json({ error: toErrorPayload(err) });
++  }
++});
++
++/**
++ * DELETE /api/plugins/repo-tokens/:tokenId
++ * Revokes a per-device token immediately.
++ */
++router.delete("/repo-tokens/:tokenId", (req, res) => {
++  try {
++    const cfg = settingsSvc.getSettings();
++    const tokens = repoAuth.getDeviceTokens(cfg);
++    const remaining = tokens.filter((t) => t.id !== req.params.tokenId);
++    if (remaining.length === tokens.length) {
++      return res.status(404).json({ error: "Token not found." });
++    }
++    settingsSvc.updateSettings({ PLUGIN_REPO_DEVICE_TOKENS: remaining });
++    repoAuditEvent(req, "PLUGIN_REPO_TOKEN_REVOKED", { tokenId: req.params.tokenId });
++    res.json({ success: true });
++  } catch (err) {
++    res.status(500).json({ error: toErrorPayload(err) });
++  }
++});
++
+ module.exports = router;
+diff --git a/routes/repo.routes.js b/routes/repo.routes.js
+index 7794deea..3220b48c 100644
+--- a/routes/repo.routes.js
++++ b/routes/repo.routes.js
+@@ -1,7 +1,8 @@
+ /**
+- * Device-facing ATAK "Update Server" plugin repo. Mounted at /repo in server.js, outside
+- * requirePermission/portalAuth — ATAK's own HTTP client only speaks Basic Auth / Bearer /
+- * anonymous, never an Authentik cookie session. See PLAN.md §1 for the protocol.
++ * Device-facing ATAK "Update Server" plugin repo. Mounted at /repo in server.js behind
++ * requireRepoAuth (services/repoAuth.middleware.js) — ATAK's own HTTP client only speaks
++ * Basic Auth / Bearer / anonymous, never an Authentik cookie session. See PLAN.md §1 for
++ * the protocol.
+  *
+  * GET is enough for both GET and HEAD: Express dispatches HEAD to the matching GET handler
+  * with the body stripped automatically.
+@@ -25,11 +26,26 @@ router.get(["/product.infz", "/:abiVersion/product.infz"], (req, res) => {
+ 
+ // id-based, never filename-based — id only ever resolves against paths already present
+ // in the manifest, which is what rules out path traversal here (see PLAN.md Step 14).
+-router.get("/apk/:id", (req, res) => {
+-  const filePath = pluginsSvc.getPluginFilePath(req.params.id);
+-  if (!filePath || !fs.existsSync(filePath)) return res.status(404).end();
+-  res.setHeader("Content-Type", "application/vnd.android.package-archive");
+-  res.sendFile(filePath);
++// Only plugins listed in product.inf are downloadable, and only while the file on disk still
++// matches the SHA-256 published for it there.
++router.get("/apk/:id", async (req, res) => {
++  try {
++    const plugin = (pluginsSvc.loadManifest().plugins || []).find((p) => p.id === req.params.id);
++    if (!plugin || !productRepo.isEligible(plugin)) return res.status(404).end();
++    const filePath = pluginsSvc.getPluginFilePath(req.params.id);
++    if (!filePath || !fs.existsSync(filePath)) return res.status(404).end();
++    const check = await productRepo.verifyPluginFile(plugin, filePath);
++    if (!check.ok) {
++      console.error(`[repo] Refusing to serve plugin ${plugin.id} (${plugin.filename}): ${check.reason}. Re-upload it or run scripts/backfill-plugin-metadata.js --rehash.`);
++      return res.status(409).end();
++    }
++    res.setHeader("Content-Type", "application/vnd.android.package-archive");
++    res.setHeader("X-Content-SHA256", plugin.sha256);
++    res.sendFile(filePath);
++  } catch (err) {
++    console.error("[repo] APK download failed:", err?.message || err);
++    if (!res.headersSent) res.status(500).end();
++  }
+ });
+ 
+ router.get("/icon/:id", (req, res) => {
+diff --git a/scripts/backfill-plugin-metadata.js b/scripts/backfill-plugin-metadata.js
+index 6e1db6d6..2dfa6d31 100644
+--- a/scripts/backfill-plugin-metadata.js
++++ b/scripts/backfill-plugin-metadata.js
+@@ -3,18 +3,25 @@
+  * One-time migration: fill in sha256/pluginApi/package_name/version/etc. for plugin
+  * manifest entries that predate the ATAK plugin repo feature (PLAN.md Step 4).
+  * Safe to re-run: entries that already have a sha256 are skipped.
++ *
++ *   --rehash  also re-read every entry that already has a sha256. Use this only after you
++ *             have deliberately replaced an APK on disk and checked it is the file you want
++ *             to publish: /repo/apk/:id refuses to serve a file whose hash no longer
++ *             matches the manifest.
+  */
+ const path = require("path");
+ const fs = require("fs");
+ const pluginsSvc = require("../services/plugins.service");
+ 
++const REHASH = process.argv.includes("--rehash");
++
+ async function main() {
+   const manifest = pluginsSvc.loadManifest();
+   let updated = 0;
+   let skippedMissingFile = 0;
+ 
+   for (const plugin of manifest.plugins) {
+-    if (plugin.sha256) continue;
++    if (plugin.sha256 && !REHASH) continue;
+     const filePath = path.join(pluginsSvc.PLUGINS_DIR, plugin.filename || "");
+     if (!fs.existsSync(filePath)) {
+       skippedMissingFile++;
+@@ -24,7 +31,11 @@ async function main() {
+     plugin.package_name = plugin.package_name || apkInfo.package_name;
+     plugin.version = plugin.version || apkInfo.version;
+     plugin.revision_code = plugin.revision_code != null ? plugin.revision_code : apkInfo.revision_code;
++    if (REHASH && plugin.sha256 && plugin.sha256 !== apkInfo.sha256) {
++      console.warn(`[backfill] ${plugin.id} (${plugin.filename}): SHA-256 changed from ${plugin.sha256} to ${apkInfo.sha256}`);
++    }
+     plugin.sha256 = apkInfo.sha256;
++    plugin.size = fs.statSync(filePath).size;
+     plugin.pluginApi = apkInfo.pluginApi;
+     plugin.osRequirement = apkInfo.osRequirement;
+     plugin.iconFile = apkInfo.iconFile;
+diff --git a/scripts/run-tests.js b/scripts/run-tests.js
+index aba0b888..2d0de557 100644
+--- a/scripts/run-tests.js
++++ b/scripts/run-tests.js
+@@ -23,6 +23,7 @@ const TEST_FILES = [
+   "userRequestsOtherAgency.test.js",
+   "apkInspect.test.js",
+   "productRepo.test.js",
++  "repoAuth.test.js",
+ ];
+ 
+ const testsDir = path.join(__dirname, "..", "tests");
+diff --git a/server.js b/server.js
+index d167ff1c..aa35aba9 100644
+--- a/server.js
++++ b/server.js
+@@ -12,6 +12,7 @@ const { URL } = require("url");
+ const pkg = require("./package.json");
+ const mutualAidSvc = require("./services/mutualAid.service");
+ const portalAuth = require("./services/portalAuth.middleware");
++const repoAuth = require("./services/repoAuth.middleware");
+ const portalAuthEnrich = require("./services/portalAuthEnrich.middleware");
+ const emailSvc = require("./services/email.service");
+ const smsSvc = require("./services/sms.service");
+@@ -235,8 +236,9 @@ function isPublicPortalBypass(req) {
+   if (p.startsWith("/api/public/locate/")) return true;
+   // Device-facing ATAK plugin repo (Update Server). ATAK's HTTP client only speaks
+   // Basic Auth / Bearer / anonymous, never an Authentik cookie session — gated instead
+-  // by optionalRepoBasicAuth, mounted separately below.
+-  if (p === "/repo" || p.startsWith("/repo/")) return true;
++  // by requireRepoAuth, mounted separately below. In "portal" auth mode it stays behind
++  // the normal session gate instead.
++  if ((p === "/repo" || p.startsWith("/repo/")) && !repoAuth.isPortalMode()) return true;
+   // Tokenized access-request review (under /request-access* for Caddy public bypass)
+   if (method === "GET" && /^\/request-access\/[a-f0-9]{32,64}$/i.test(p)) return true;
+   if (method === "GET" && /^\/request-access\/[a-f0-9]{32,64}\/(data|meta)$/i.test(p)) {
+@@ -470,12 +472,9 @@ app.get("/api/plugins/:id/download", (req, res) => {
+ });
+ app.use("/api/audit-log", requirePermission("page.audit_log"), require("./routes/auditLog.routes"));
+ app.use("/api/plugins", requirePermission("page.plugin_manager"), require("./routes/plugins.routes"));
+-// Public, device-facing ATAK plugin repo (Update Server). No Authentik session possible
+-// here — ATAK's HTTP client only speaks Basic Auth / Bearer / anonymous. See PLAN.md.
+-{
+-  const repoAuth = require("./services/repoAuth.middleware");
+-  app.use("/repo", repoAuth.repoRateLimit, repoAuth.optionalRepoBasicAuth, require("./routes/repo.routes"));
+-}
++// Device-facing ATAK plugin repo (Update Server). Authentication is required unless an
++// admin explicitly opts into anonymous access — see services/repoAuth.middleware.js.
++app.use("/repo", repoAuth.repoRateLimit, repoAuth.requireRepoAuth, require("./routes/repo.routes"));
+ app.use("/api/integrations", requirePermission("page.integrations"), require("./routes/integrations.routes"));
+ app.use("/api/ssh", requirePermission("page.integrations"), require("./routes/ssh.routes"));
+ app.use("/api/map", requireMapAccess, require("./routes/map.routes"));
+diff --git a/services/productRepo.service.js b/services/productRepo.service.js
+index 53473afc..12b17fcf 100644
+--- a/services/productRepo.service.js
++++ b/services/productRepo.service.js
+@@ -3,7 +3,9 @@
+  * (product.inf / product.infz). See PLAN.md §1.2-§1.3 for the protocol this implements.
+  */
+ 
++const fs = require("fs");
+ const archiver = require("archiver");
++const apkInspect = require("./apkInspect.service");
+ const pluginsSvc = require("./plugins.service");
+ const settingsSvc = require("./settings.service");
+ const { getString } = require("./env");
+@@ -29,8 +31,42 @@ function escapeField(value) {
+   return String(value).replace(/,/g, "\\u002c").replace(/\n/g, "\\n");
+ }
+ 
++const SHA256_HEX = /^[0-9a-f]{64}$/;
++
+ function isEligible(plugin) {
+-  return !!(plugin.package_name && plugin.sha256 && plugin.pluginApi);
++  return !!(plugin.package_name && plugin.pluginApi && typeof plugin.sha256 === "string" && SHA256_HEX.test(plugin.sha256));
++}
++
++// path -> { size, mtimeMs, sha256 } so each APK is hashed once per change on disk, not on
++// every device download.
++const fileHashCache = new Map();
++
++/**
++ * Check that the APK on disk still matches the SHA-256 published for it in product.inf.
++ * A mismatch means the file changed after ingest (replaced, truncated, corrupted), so it
++ * must not be served under the old hash.
++ * @returns {Promise<{ ok: boolean, reason?: string, actual?: string }>}
++ */
++async function verifyPluginFile(plugin, filePath) {
++  if (!plugin || typeof plugin.sha256 !== "string" || !SHA256_HEX.test(plugin.sha256)) {
++    return { ok: false, reason: "no-published-hash" };
++  }
++  let stat;
++  try {
++    stat = fs.statSync(filePath);
++  } catch (_) {
++    return { ok: false, reason: "missing-file" };
++  }
++  const cached = fileHashCache.get(filePath);
++  let actual;
++  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
++    actual = cached.sha256;
++  } else {
++    actual = await apkInspect.sha256File(filePath);
++    fileHashCache.set(filePath, { size: stat.size, mtimeMs: stat.mtimeMs, sha256: actual });
++  }
++  if (actual !== plugin.sha256) return { ok: false, reason: "hash-mismatch", actual };
++  return { ok: true };
+ }
+ 
+ function buildProductInfLine(plugin, baseUrl) {
+@@ -63,7 +99,7 @@ function buildProductInf() {
+   const eligible = plugins.filter(isEligible);
+   const skipped = plugins.length - eligible.length;
+   if (skipped > 0) {
+-    console.warn(`[productRepo] Skipping ${skipped} plugin(s) missing required metadata (package_name/sha256/pluginApi) — run scripts/backfill-plugin-metadata.js`);
++    console.warn(`[productRepo] Skipping ${skipped} plugin(s) missing required metadata (package_name/valid sha256/pluginApi) — run scripts/backfill-plugin-metadata.js`);
+   }
+   if (!baseUrl) {
+     console.warn("[productRepo] TAK_PORTAL_PUBLIC_URL is not set — appUri/iconUri in product.inf will be relative and ATAK will likely fail to resolve them.");
+@@ -86,4 +122,4 @@ function streamProductInfz(res) {
+   archive.finalize();
+ }
+ 
+-module.exports = { getPublicBaseUrl, buildProductInf, streamProductInfz, isEligible };
++module.exports = { getPublicBaseUrl, buildProductInf, streamProductInfz, isEligible, verifyPluginFile };
+diff --git a/services/repoAuth.middleware.js b/services/repoAuth.middleware.js
+index a8f564c4..c6faa5f7 100644
+--- a/services/repoAuth.middleware.js
++++ b/services/repoAuth.middleware.js
+@@ -1,15 +1,33 @@
+ /**
+- * Optional HTTP Basic Auth gate for the device-facing /repo/* routes (PLAN.md §Step 9).
++ * Auth gate for the device-facing /repo/* routes (PLAN.md §Step 9).
++ *
++ * The repo requires authentication by default. PLUGIN_REPO_AUTH_MODE picks how:
++ *
++ *   "credentials" (default) — every request must carry a per-device token
++ *       (`Authorization: Bearer <token>`, or HTTP Basic with the token as the password) or,
++ *       if enabled, the shared Basic Auth username/password. With nothing configured, every
++ *       request is refused: the repo fails closed rather than open.
++ *   "portal" — /repo stays behind TAK Portal's normal Authentik forward-auth session. Only
++ *       useful when the device reaches TAK Portal through something that supplies that
++ *       session (ATAK's own update client cannot follow an SSO login). Refused outright if
++ *       PORTAL_AUTH_ENABLED is off, because then there is no session to check.
++ *   "anonymous" — explicit opt-in: anyone who can reach the URL can list and download every
++ *       plugin. Only for networks that are already access-controlled (VPN, isolated LAN).
++ *
+  * ATAK's update-server client only speaks Basic Auth / Bearer / anonymous — never a cookie
+- * session — so this is deliberately separate from the Authentik-backed portalAuth gate.
++ * session — which is why "credentials" is separate from the Authentik-backed portalAuth gate.
+  *
+- * Password is hashed with Node's built-in crypto.scrypt (no native dependency needed,
+- * consistent with why app-info-parser was chosen over shelling out to aapt).
++ * Shared password: hashed with Node's built-in crypto.scrypt (no native dependency).
++ * Device tokens: 256-bit random values, stored only as SHA-256 hashes; shown once at creation.
+  */
+ const crypto = require("crypto");
+ const settingsSvc = require("./settings.service");
++const { getBool } = require("./env");
+ 
+ const SCRYPT_KEYLEN = 64;
++const AUTH_MODES = ["credentials", "portal", "anonymous"];
++const DEFAULT_AUTH_MODE = "credentials";
++const MAX_TOKEN_LABEL_LENGTH = 80;
+ 
+ function hashPassword(password) {
+   const salt = crypto.randomBytes(16).toString("hex");
+@@ -41,46 +59,155 @@ function constantTimeStringEqual(a, b) {
+   return crypto.timingSafeEqual(bufA, bufB);
+ }
+ 
++function getAuthMode(cfg) {
++  const mode = String((cfg && cfg.PLUGIN_REPO_AUTH_MODE) || "").trim().toLowerCase();
++  return AUTH_MODES.includes(mode) ? mode : DEFAULT_AUTH_MODE;
++}
++
++function isPortalMode(cfg) {
++  return getAuthMode(cfg || settingsSvc.getSettings()) === "portal";
++}
++
++function getDeviceTokens(cfg) {
++  const list = cfg && cfg.PLUGIN_REPO_DEVICE_TOKENS;
++  if (!Array.isArray(list)) return [];
++  return list.filter(
++    (t) => t && typeof t.id === "string" && typeof t.hash === "string" && /^[0-9a-f]{64}$/.test(t.hash)
++  );
++}
++
++function hashToken(token) {
++  return crypto.createHash("sha256").update(String(token), "utf8").digest("hex");
++}
++
++/**
++ * Create a new per-device token. Returns the plaintext token (show it once, never store it)
++ * and the record to persist.
++ */
++function createDeviceToken(label) {
++  const token = crypto.randomBytes(32).toString("base64url");
++  const record = {
++    id: crypto.randomBytes(8).toString("hex"),
++    label: String(label || "").trim().slice(0, MAX_TOKEN_LABEL_LENGTH) || "Unnamed device",
++    hash: hashToken(token),
++    createdAt: new Date().toISOString(),
++  };
++  return { token, record };
++}
++
++/** Token list safe to send to the admin UI (no hashes). */
++function publicTokenList(cfg) {
++  return getDeviceTokens(cfg).map((t) => ({ id: t.id, label: t.label || "", createdAt: t.createdAt || null }));
++}
++
++function findDeviceToken(presented, cfg) {
++  if (!presented) return null;
++  const presentedHash = Buffer.from(hashToken(presented), "hex");
++  let match = null;
++  // Compare against every token so timing doesn't reveal which (if any) matched.
++  for (const t of getDeviceTokens(cfg)) {
++    if (crypto.timingSafeEqual(presentedHash, Buffer.from(t.hash, "hex")) && !match) match = t;
++  }
++  return match;
++}
++
++function parseAuthorization(header) {
++  const value = String(header || "");
++  const space = value.indexOf(" ");
++  if (space < 0) return null;
++  const scheme = value.slice(0, space).toLowerCase();
++  const param = value.slice(space + 1).trim();
++  if (!param) return null;
++  if (scheme === "bearer") return { scheme: "bearer", token: param };
++  if (scheme === "basic") {
++    const decoded = Buffer.from(param, "base64").toString("utf8");
++    const idx = decoded.indexOf(":");
++    return {
++      scheme: "basic",
++      user: idx >= 0 ? decoded.slice(0, idx) : decoded,
++      pass: idx >= 0 ? decoded.slice(idx + 1) : "",
++    };
++  }
++  return null;
++}
++
++function isSharedBasicConfigured(cfg) {
++  return (
++    String(cfg.PLUGIN_REPO_BASIC_AUTH_ENABLED).toLowerCase() === "true" &&
++    !!cfg.PLUGIN_REPO_BASIC_AUTH_USER &&
++    !!cfg.PLUGIN_REPO_BASIC_AUTH_PASS_HASH
++  );
++}
++
++/**
++ * Check request credentials against the configured device tokens and shared Basic login.
++ * @returns {{ ok: boolean, via?: string, tokenId?: string }}
++ */
++function checkCredentials(req, cfg) {
++  const auth = parseAuthorization(req.headers && req.headers.authorization);
++  if (!auth) return { ok: false };
++
++  const presentedToken = auth.scheme === "bearer" ? auth.token : auth.pass;
++  const token = findDeviceToken(presentedToken, cfg);
++  if (token) return { ok: true, via: "device-token", tokenId: token.id };
++
++  // An unset username or password never matches (no "empty login").
++  if (auth.scheme === "basic" && isSharedBasicConfigured(cfg)) {
++    const userOk = constantTimeStringEqual(auth.user, cfg.PLUGIN_REPO_BASIC_AUTH_USER);
++    const passOk = verifyPassword(auth.pass, cfg.PLUGIN_REPO_BASIC_AUTH_PASS_HASH);
++    if (userOk && passOk) return { ok: true, via: "basic" };
++  }
++  return { ok: false };
++}
++
+ function unauthorized(res) {
+   res.setHeader("WWW-Authenticate", 'Basic realm="TAK Portal Plugin Repo"');
+   return res.status(401).end();
+ }
+ 
+-function optionalRepoBasicAuth(req, res, next) {
++let warnedAnonymous = false;
++let warnedNoCredentials = false;
++
++function requireRepoAuth(req, res, next) {
+   const cfg = settingsSvc.getSettings();
+   if (String(cfg.PLUGIN_REPO_ENABLED).toLowerCase() === "false") {
+     return res.status(404).end();
+   }
+-  if (String(cfg.PLUGIN_REPO_BASIC_AUTH_ENABLED).toLowerCase() !== "true") {
++
++  const mode = getAuthMode(cfg);
++
++  if (mode === "anonymous") {
++    if (!warnedAnonymous) {
++      warnedAnonymous = true;
++      console.warn("[repoAuth] PLUGIN_REPO_AUTH_MODE=anonymous: /repo is readable by anyone who can reach it.");
++    }
+     return next();
+   }
+ 
+-  const header = req.headers.authorization || "";
+-  const [scheme, encoded] = header.split(" ");
+-  if (scheme !== "Basic" || !encoded) {
+-    return unauthorized(res);
+-  }
+-  let user = "";
+-  let pass = "";
+-  try {
+-    const decoded = Buffer.from(encoded, "base64").toString("utf8");
+-    const idx = decoded.indexOf(":");
+-    user = idx >= 0 ? decoded.slice(0, idx) : decoded;
+-    pass = idx >= 0 ? decoded.slice(idx + 1) : "";
+-  } catch (_) {
+-    return unauthorized(res);
++  if (mode === "portal") {
++    // portalAuth already ran for /repo in this mode (server.js skips the public bypass).
++    // Without PORTAL_AUTH_ENABLED it hands every visitor a bootstrap admin, so refuse.
++    const user = req.authentikUser;
++    if (!getBool("PORTAL_AUTH_ENABLED", false) || !user || !user.username || user.username === "bootstrap") {
++      return res.status(403).end();
++    }
++    return next();
+   }
+ 
+-  const userOk = constantTimeStringEqual(user, cfg.PLUGIN_REPO_BASIC_AUTH_USER || "");
+-  const passOk = verifyPassword(pass, cfg.PLUGIN_REPO_BASIC_AUTH_PASS_HASH || "");
+-  if (!userOk || !passOk) {
+-    return unauthorized(res);
++  const result = checkCredentials(req, cfg);
++  if (result.ok) {
++    req.repoAuth = { via: result.via, tokenId: result.tokenId || null };
++    return next();
+   }
+-  next();
++  if (!warnedNoCredentials && getDeviceTokens(cfg).length === 0 && !isSharedBasicConfigured(cfg)) {
++    warnedNoCredentials = true;
++    console.warn("[repoAuth] /repo requires credentials but no device token or Basic Auth login is configured; all requests are refused. Add one in Plugin Manager -> ATAK Update Server.");
++  }
++  return unauthorized(res);
+ }
+ 
+-// Light per-IP rate limit. TAK Portal has no app-wide rate limiter today, and /repo is its
+-// first surface reachable without an Authentik session, so it gets its own (PLAN.md Step 14).
++// Light per-IP rate limit. TAK Portal has no app-wide rate limiter today, and /repo is
++// reachable without an Authentik session, so it gets its own (PLAN.md Step 14).
+ const RATE_LIMIT_WINDOW_MS = 60 * 1000;
+ const RATE_LIMIT_MAX = 60;
+ const rateLimitHits = new Map(); // ip -> { count, windowStart }
+@@ -106,4 +233,17 @@ function repoRateLimit(req, res, next) {
+   next();
+ }
+ 
+-module.exports = { optionalRepoBasicAuth, hashPassword, verifyPassword, repoRateLimit };
++module.exports = {
++  AUTH_MODES,
++  DEFAULT_AUTH_MODE,
++  requireRepoAuth,
++  repoRateLimit,
++  hashPassword,
++  verifyPassword,
++  getAuthMode,
++  isPortalMode,
++  getDeviceTokens,
++  createDeviceToken,
++  publicTokenList,
++  checkCredentials,
++};
+diff --git a/settings.example.json b/settings.example.json
+index 9863657c..dbf6597e 100644
+--- a/settings.example.json
++++ b/settings.example.json
+@@ -11,6 +11,8 @@
+   "AUTHENTIK_PUBLIC_URL": "",
+   "TAK_PORTAL_PUBLIC_URL": "",
+   "PLUGIN_REPO_ENABLED": "true",
++  "PLUGIN_REPO_AUTH_MODE": "credentials",
++  "PLUGIN_REPO_DEVICE_TOKENS": [],
+   "PLUGIN_REPO_BASIC_AUTH_ENABLED": "false",
+   "PLUGIN_REPO_BASIC_AUTH_USER": "",
+   "PLUGIN_REPO_BASIC_AUTH_PASS_HASH": "",
+diff --git a/tests/productRepo.test.js b/tests/productRepo.test.js
+index 82670672..43e6a81f 100644
+--- a/tests/productRepo.test.js
++++ b/tests/productRepo.test.js
+@@ -79,4 +79,43 @@ withManifest(
+   }
+ );
+ 
+-console.log("productRepo.test.js OK");
++// Only a well-formed lowercase hex SHA-256 makes a plugin eligible.
++const base = { package_name: "com.example.x", pluginApi: "4.6.0" };
++assert.strictEqual(productRepo.isEligible({ ...base, sha256: "d".repeat(64) }), true);
++assert.strictEqual(productRepo.isEligible({ ...base, sha256: "not-a-hash" }), false);
++assert.strictEqual(productRepo.isEligible({ ...base, sha256: "D".repeat(64) }), false);
++assert.strictEqual(productRepo.isEligible({ ...base, sha256: "d".repeat(63) }), false);
++assert.strictEqual(productRepo.isEligible({ ...base, sha256: null }), false);
++
++// verifyPluginFile: serves only while the file on disk still matches the published hash.
++(async () => {
++  const fs = require("fs");
++  const os = require("os");
++  const path = require("path");
++  const crypto = require("crypto");
++  const tmp = path.join(os.tmpdir(), `productrepo-test-${process.pid}-${Date.now()}.apk`);
++  fs.writeFileSync(tmp, "original apk bytes");
++  const good = crypto.createHash("sha256").update("original apk bytes").digest("hex");
++  try {
++    assert.deepStrictEqual(await productRepo.verifyPluginFile({ sha256: good }, tmp), { ok: true });
++    const bad = await productRepo.verifyPluginFile({ sha256: "e".repeat(64) }, tmp);
++    assert.strictEqual(bad.ok, false);
++    assert.strictEqual(bad.reason, "hash-mismatch");
++    assert.strictEqual((await productRepo.verifyPluginFile({ sha256: null }, tmp)).reason, "no-published-hash");
++
++    // File replaced on disk after ingest => mismatch even though the old hash was cached.
++    fs.writeFileSync(tmp, "tampered apk bytes, different length");
++    const later = new Date(Date.now() + 5000);
++    fs.utimesSync(tmp, later, later);
++    const after = await productRepo.verifyPluginFile({ sha256: good }, tmp);
++    assert.strictEqual(after.ok, false);
++    assert.strictEqual(after.reason, "hash-mismatch");
++  } finally {
++    fs.unlinkSync(tmp);
++  }
++  assert.strictEqual((await productRepo.verifyPluginFile({ sha256: good }, tmp)).reason, "missing-file");
++  console.log("productRepo.test.js OK");
++})().catch((err) => {
++  console.error(err);
++  process.exit(1);
++});
+diff --git a/tests/repoAuth.test.js b/tests/repoAuth.test.js
+new file mode 100644
+index 00000000..035ec48c
+--- /dev/null
++++ b/tests/repoAuth.test.js
+@@ -0,0 +1,115 @@
++const assert = require("assert");
++const settingsSvc = require("../services/settings.service");
++const repoAuth = require("../services/repoAuth.middleware");
++
++// Stub settings so this test never reads or writes the real data/settings.json.
++let current = {};
++settingsSvc.getSettings = () => current;
++settingsSvc.get = (name, fallback) =>
++  Object.prototype.hasOwnProperty.call(current, name) ? current[name] : fallback;
++
++function run(cfg, { authorization, authentikUser } = {}) {
++  current = cfg;
++  const req = { headers: {}, ip: "127.0.0.1" };
++  if (authorization) req.headers.authorization = authorization;
++  if (authentikUser) req.authentikUser = authentikUser;
++  const res = {
++    statusCode: 200,
++    headers: {},
++    setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
++    status(code) { this.statusCode = code; return this; },
++    end() { this.ended = true; return this; },
++  };
++  let nextCalled = false;
++  repoAuth.requireRepoAuth(req, res, () => { nextCalled = true; });
++  return { allowed: nextCalled, status: nextCalled ? 200 : res.statusCode, res, req };
++}
++
++const basic = (user, pass) => "Basic " + Buffer.from(`${user}:${pass}`).toString("base64");
++
++// Default (no auth settings at all) => credentials mode, fails closed.
++{
++  const r = run({});
++  assert.strictEqual(repoAuth.getAuthMode({}), "credentials");
++  assert.strictEqual(r.allowed, false);
++  assert.strictEqual(r.status, 401);
++  assert.ok(/Basic/.test(r.res.headers["www-authenticate"]));
++}
++
++// Unknown mode falls back to credentials, never anonymous.
++assert.strictEqual(repoAuth.getAuthMode({ PLUGIN_REPO_AUTH_MODE: "open" }), "credentials");
++assert.strictEqual(run({ PLUGIN_REPO_AUTH_MODE: "open" }).allowed, false);
++
++// Upgrading from the old default (Basic Auth off) no longer means anonymous.
++assert.strictEqual(run({ PLUGIN_REPO_ENABLED: "true", PLUGIN_REPO_BASIC_AUTH_ENABLED: "false" }).allowed, false);
++
++// Disabled repo => 404 regardless of mode.
++assert.strictEqual(run({ PLUGIN_REPO_ENABLED: "false", PLUGIN_REPO_AUTH_MODE: "anonymous" }).status, 404);
++
++// Anonymous only when explicitly chosen.
++assert.strictEqual(run({ PLUGIN_REPO_AUTH_MODE: "anonymous" }).allowed, true);
++
++// Device tokens: Bearer and Basic-with-token-as-password both work; wrong token does not.
++{
++  const { token, record } = repoAuth.createDeviceToken("Team 2 tablet");
++  assert.ok(token.length >= 40);
++  assert.ok(/^[0-9a-f]{64}$/.test(record.hash));
++  assert.ok(!JSON.stringify(record).includes(token), "plaintext token must not be stored");
++  const cfg = { PLUGIN_REPO_DEVICE_TOKENS: [record] };
++
++  const bearer = run(cfg, { authorization: `Bearer ${token}` });
++  assert.strictEqual(bearer.allowed, true);
++  assert.strictEqual(bearer.req.repoAuth.tokenId, record.id);
++  assert.strictEqual(run(cfg, { authorization: basic("anyone", token) }).allowed, true);
++  assert.strictEqual(run(cfg, { authorization: `Bearer ${token}x` }).allowed, false);
++  assert.strictEqual(run(cfg, { authorization: basic("anyone", "wrong") }).allowed, false);
++  assert.strictEqual(run(cfg).status, 401);
++
++  // Revoked (removed) token stops working.
++  assert.strictEqual(run({ PLUGIN_REPO_DEVICE_TOKENS: [] }, { authorization: `Bearer ${token}` }).allowed, false);
++
++  // Admin UI listing never includes hashes.
++  const listed = repoAuth.publicTokenList(cfg);
++  assert.deepStrictEqual(Object.keys(listed[0]).sort(), ["createdAt", "id", "label"]);
++}
++
++// Shared Basic login.
++{
++  const cfg = {
++    PLUGIN_REPO_BASIC_AUTH_ENABLED: "true",
++    PLUGIN_REPO_BASIC_AUTH_USER: "atak",
++    PLUGIN_REPO_BASIC_AUTH_PASS_HASH: repoAuth.hashPassword("s3cret-pass"),
++  };
++  assert.strictEqual(run(cfg, { authorization: basic("atak", "s3cret-pass") }).allowed, true);
++  assert.strictEqual(run(cfg, { authorization: basic("atak", "nope") }).allowed, false);
++  assert.strictEqual(run(cfg, { authorization: basic("other", "s3cret-pass") }).allowed, false);
++  // Toggle off => shared login no longer accepted.
++  assert.strictEqual(
++    run({ ...cfg, PLUGIN_REPO_BASIC_AUTH_ENABLED: "false" }, { authorization: basic("atak", "s3cret-pass") }).allowed,
++    false
++  );
++  // Enabled but no password set => an empty login never matches.
++  assert.strictEqual(
++    run({ PLUGIN_REPO_BASIC_AUTH_ENABLED: "true", PLUGIN_REPO_BASIC_AUTH_USER: "" }, { authorization: basic("", "") }).allowed,
++    false
++  );
++}
++
++// Portal mode: needs PORTAL_AUTH_ENABLED and a real (non-bootstrap) user.
++{
++  const user = { username: "jdoe" };
++  assert.strictEqual(run({ PLUGIN_REPO_AUTH_MODE: "portal" }, { authentikUser: user }).status, 403);
++  assert.strictEqual(
++    run({ PLUGIN_REPO_AUTH_MODE: "portal", PORTAL_AUTH_ENABLED: "true" }, { authentikUser: { username: "bootstrap" } }).status,
++    403
++  );
++  assert.strictEqual(run({ PLUGIN_REPO_AUTH_MODE: "portal", PORTAL_AUTH_ENABLED: "true" }).status, 403);
++  assert.strictEqual(
++    run({ PLUGIN_REPO_AUTH_MODE: "portal", PORTAL_AUTH_ENABLED: "true" }, { authentikUser: user }).allowed,
++    true
++  );
++  assert.strictEqual(repoAuth.isPortalMode({ PLUGIN_REPO_AUTH_MODE: "portal" }), true);
++  assert.strictEqual(repoAuth.isPortalMode({}), false);
++}
++
++console.log("repoAuth.test.js OK");
+diff --git a/views/plugin-manager.ejs b/views/plugin-manager.ejs
+index 950fe2e8..1eea1f63 100644
+--- a/views/plugin-manager.ejs
++++ b/views/plugin-manager.ejs
+@@ -125,20 +125,57 @@
+           <input type="checkbox" id="repoEnabledToggle" />
+           Enable ATAK Update Server
+         </label>
+-        <label class="row" style="align-items: center; gap: 8px;">
+-          <input type="checkbox" id="repoBasicAuthToggle" />
+-          Require HTTP Basic Auth
++      </div>
++      <div style="margin-top: 12px;">
++        <label>Device access
++          <select id="repoAuthMode" style="width: 100%; max-width: 520px;">
++            <option value="credentials">Require a device token or login (recommended)</option>
++            <option value="portal">Require a TAK Portal (Authentik) session</option>
++            <option value="anonymous">Anonymous: anyone who can reach the URL (not recommended)</option>
++          </select>
+         </label>
++        <p id="repoAuthModeHelp" class="muted" style="margin-top: 6px;"></p>
++        <p id="repoAnonymousWarning" class="msg error" style="display: none; margin-top: 6px;">
++          Anonymous access lets anyone who can reach this URL list and download every plugin
++          here. Only use it on a network that is already access-controlled (VPN or isolated LAN).
++        </p>
++        <p id="repoNoCredentialsWarning" class="msg error" style="display: none; margin-top: 6px;">
++          No device token or login is set up yet, so devices are refused. Create a device token below.
++        </p>
+       </div>
+-      <div id="repoBasicAuthFields" style="display: none; margin-top: 12px;">
+-        <div class="row" style="flex-wrap: wrap; gap: 16px;">
+-          <label>Username
+-            <input type="text" id="repoBasicAuthUser" style="width: 100%;" />
++      <div id="repoCredentialFields">
++        <h4 style="margin: 16px 0 4px;">Device tokens</h4>
++        <p class="muted" style="margin-top: 0;">
++          One token per device or team. When ATAK asks for a login, enter any username and the
++          token as the password. A token is shown once when created; revoke it if a device is lost.
++        </p>
++        <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: flex-end;">
++          <label>Device label
++            <input type="text" id="repoTokenLabel" maxlength="80" placeholder="e.g. Team 2 tablet" />
+           </label>
+-          <label>Password <span id="repoPasswordSetHint" class="muted" style="display: none;">(already set &mdash; leave blank to keep)</span>
+-            <input type="password" id="repoBasicAuthPassword" autocomplete="new-password" style="width: 100%;" />
++          <button class="btn" type="button" id="repoCreateTokenBtn">Create token</button>
++        </div>
++        <div id="repoNewToken" style="display: none; margin-top: 8px;">
++          <p class="muted" style="margin: 0 0 4px;">Copy this token now. It will not be shown again.</p>
++          <code id="repoNewTokenValue" style="padding: 8px 12px; background: var(--bg); border-radius: 6px; word-break: break-all;"></code>
++        </div>
++        <ul id="repoTokenList" style="margin-top: 8px; padding-left: 18px;"></ul>
++        <div class="row" style="gap: 24px; flex-wrap: wrap; margin-top: 16px;">
++          <label class="row" style="align-items: center; gap: 8px;">
++            <input type="checkbox" id="repoBasicAuthToggle" />
++            Also accept a shared HTTP Basic Auth login
+           </label>
+         </div>
++        <div id="repoBasicAuthFields" style="display: none; margin-top: 12px;">
++          <div class="row" style="flex-wrap: wrap; gap: 16px;">
++            <label>Username
++              <input type="text" id="repoBasicAuthUser" style="width: 100%;" />
++            </label>
++            <label>Password <span id="repoPasswordSetHint" class="muted" style="display: none;">(already set &mdash; leave blank to keep)</span>
++              <input type="password" id="repoBasicAuthPassword" autocomplete="new-password" style="width: 100%;" />
++            </label>
++          </div>
++        </div>
+       </div>
+       <button class="btn" type="button" id="saveRepoSettingsBtn" style="margin-top: 12px;">Save</button>
+       <div id="repoSettingsMsg" class="msg"></div>
+@@ -810,6 +847,16 @@
+   const repoBasicAuthUser = document.getElementById("repoBasicAuthUser");
+   const repoBasicAuthPassword = document.getElementById("repoBasicAuthPassword");
+   const repoPasswordSetHint = document.getElementById("repoPasswordSetHint");
++  const repoAuthMode = document.getElementById("repoAuthMode");
++  const repoAuthModeHelp = document.getElementById("repoAuthModeHelp");
++  const repoAnonymousWarning = document.getElementById("repoAnonymousWarning");
++  const repoNoCredentialsWarning = document.getElementById("repoNoCredentialsWarning");
++  const repoCredentialFields = document.getElementById("repoCredentialFields");
++  const repoTokenLabel = document.getElementById("repoTokenLabel");
++  const repoCreateTokenBtn = document.getElementById("repoCreateTokenBtn");
++  const repoNewToken = document.getElementById("repoNewToken");
++  const repoNewTokenValue = document.getElementById("repoNewTokenValue");
++  const repoTokenList = document.getElementById("repoTokenList");
+   const saveRepoSettingsBtn = document.getElementById("saveRepoSettingsBtn");
+   const repoSettingsMsg = document.getElementById("repoSettingsMsg");
+ 
+@@ -825,6 +872,81 @@
+     });
+   }
+ 
++  const REPO_AUTH_MODE_HELP = {
++    credentials: "Devices must send a device token or the shared login. ATAK prompts for it on first sync.",
++    portal: "Only requests that already carry a TAK Portal (Authentik) session are served. ATAK's own update client cannot sign in to Authentik, so use this only if devices reach the portal through something that supplies that session. Do not add /repo/* to the Caddy public paths in this mode.",
++    anonymous: "No authentication. Anyone who can reach the URL can list and download every plugin.",
++  };
++  let repoLastSettings = null;
++
++  function updateRepoAuthModeUi() {
++    const mode = (repoAuthMode && repoAuthMode.value) || "credentials";
++    if (repoAuthModeHelp) repoAuthModeHelp.textContent = REPO_AUTH_MODE_HELP[mode] || "";
++    if (repoAnonymousWarning) repoAnonymousWarning.style.display = mode === "anonymous" ? "block" : "none";
++    if (repoCredentialFields) repoCredentialFields.style.display = mode === "credentials" ? "block" : "none";
++    const hasCredential = !!(repoLastSettings && (
++      (repoLastSettings.deviceTokens && repoLastSettings.deviceTokens.length) ||
++      (repoLastSettings.basicAuthEnabled && repoLastSettings.basicAuthUser && repoLastSettings.hasBasicAuthPassword)
++    ));
++    if (repoNoCredentialsWarning) {
++      repoNoCredentialsWarning.style.display = mode === "credentials" && repoLastSettings && !hasCredential ? "block" : "none";
++    }
++  }
++
++  if (repoAuthMode) repoAuthMode.addEventListener("change", updateRepoAuthModeUi);
++
++  function renderRepoTokens(tokens) {
++    if (!repoTokenList) return;
++    if (!tokens || !tokens.length) {
++      repoTokenList.innerHTML = "<li class=\"muted\">No device tokens yet.</li>";
++      return;
++    }
++    repoTokenList.innerHTML = tokens.map(function (t) {
++      const created = t.createdAt ? new Date(t.createdAt).toLocaleString() : "";
++      return "<li style=\"margin: 4px 0;\">" + esc(t.label || "Unnamed device") +
++        (created ? " <span class=\"muted\">(created " + esc(created) + ")</span>" : "") +
++        " <button class=\"btn danger\" type=\"button\" data-revoke-token=\"" + esc(t.id) + "\">Revoke</button></li>";
++    }).join("");
++  }
++
++  if (repoTokenList) {
++    repoTokenList.addEventListener("click", async function (e) {
++      const btn = e.target.closest("[data-revoke-token]");
++      if (!btn) return;
++      if (!confirm("Revoke this device token? Devices using it will stop syncing.")) return;
++      try {
++        const res = await fetch("/api/plugins/repo-tokens/" + encodeURIComponent(btn.getAttribute("data-revoke-token")), { method: "DELETE" });
++        const data = await res.json();
++        if (!res.ok) throw new Error(data.error || "Revoke failed");
++        setRepoSettingsMsg("Token revoked.", true);
++        loadRepoSettings();
++      } catch (err) {
++        setRepoSettingsMsg(err.message || "Revoke failed", false);
++      }
++    });
++  }
++
++  if (repoCreateTokenBtn) {
++    repoCreateTokenBtn.addEventListener("click", async function () {
++      try {
++        const res = await fetch("/api/plugins/repo-tokens", {
++          method: "POST",
++          headers: { "Content-Type": "application/json" },
++          body: JSON.stringify({ label: (repoTokenLabel && repoTokenLabel.value || "").trim() }),
++        });
++        const data = await res.json();
++        if (!res.ok) throw new Error(data.error || "Could not create token");
++        if (repoNewTokenValue) repoNewTokenValue.textContent = data.token;
++        if (repoNewToken) repoNewToken.style.display = "block";
++        if (repoTokenLabel) repoTokenLabel.value = "";
++        setRepoSettingsMsg("Token created.", true);
++        loadRepoSettings();
++      } catch (err) {
++        setRepoSettingsMsg(err.message || "Could not create token", false);
++      }
++    });
++  }
++
+   async function loadRepoSettings() {
+     try {
+       const res = await fetch("/api/plugins/repo-settings");
+@@ -836,7 +958,11 @@
+           ? data.eligibleCount + " of " + data.totalCount + " plugin(s) currently visible to ATAK devices"
+           : "No plugins uploaded yet.";
+       }
++      repoLastSettings = data;
+       if (repoEnabledToggle) repoEnabledToggle.checked = !!data.enabled;
++      if (repoAuthMode) repoAuthMode.value = data.authMode || "credentials";
++      renderRepoTokens(data.deviceTokens || []);
++      updateRepoAuthModeUi();
+       if (repoBasicAuthToggle) repoBasicAuthToggle.checked = !!data.basicAuthEnabled;
+       if (repoBasicAuthFields) repoBasicAuthFields.style.display = data.basicAuthEnabled ? "block" : "none";
+       if (repoBasicAuthUser) repoBasicAuthUser.value = data.basicAuthUser || "";
+@@ -848,10 +974,15 @@
+ 
+   if (saveRepoSettingsBtn) {
+     saveRepoSettingsBtn.addEventListener("click", async function () {
++      if (repoAuthMode && repoAuthMode.value === "anonymous" && (!repoLastSettings || repoLastSettings.authMode !== "anonymous") &&
++          !confirm("Allow anonymous access? Anyone who can reach the repo URL will be able to download every plugin.")) {
++        return;
++      }
+       setRepoSettingsMsg("Saving…", true);
+       try {
+         const body = {
+           enabled: !!(repoEnabledToggle && repoEnabledToggle.checked),
++          authMode: (repoAuthMode && repoAuthMode.value) || "credentials",
+           basicAuthEnabled: !!(repoBasicAuthToggle && repoBasicAuthToggle.checked),
+           basicAuthUser: (repoBasicAuthUser && repoBasicAuthUser.value || "").trim(),
+         };
+-- 
+2.43.0
+

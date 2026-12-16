@@ -8,7 +8,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PATCH_FILE="$SCRIPT_DIR/patches/0001-atak-plugin-repo.patch"
+PATCH_DIR="$SCRIPT_DIR/patches"
 TARGET="${1:-$HOME/TAK-Portal}"
 
 echo "==> Target TAK Portal install: $TARGET"
@@ -21,8 +21,11 @@ if [[ ! -e "$TARGET/.git" ]]; then
   exit 1
 fi
 
-if [[ ! -f "$PATCH_FILE" ]]; then
-  echo "ERROR: patch file not found at $PATCH_FILE" >&2
+shopt -s nullglob
+PATCHES=("$PATCH_DIR"/[0-9][0-9][0-9][0-9]-*.patch)
+shopt -u nullglob
+if [[ ${#PATCHES[@]} -eq 0 ]]; then
+  echo "ERROR: no patch files found in $PATCH_DIR" >&2
   exit 1
 fi
 
@@ -34,16 +37,23 @@ if [[ -n "$(git status --porcelain)" ]]; then
   exit 1
 fi
 
-if git log --oneline | grep -q "Serve managed plugins to ATAK devices via the Update Server protocol"; then
-  echo "==> Patch already applied to this checkout. Skipping git am."
-else
-  echo "==> Applying patch..."
+# Patches apply in filename order. Each is skipped if a commit with its subject is already
+# in the checkout, so re-running the installer after an update applies only the new ones.
+# (Read the log into a variable first: `git log | grep -q` trips pipefail via SIGPIPE.)
+for PATCH_FILE in "${PATCHES[@]}"; do
+  APPLIED_SUBJECTS="$(git log --format=%s)"
+  SUBJECT="$(git mailinfo /dev/null /dev/null < "$PATCH_FILE" | sed -n 's/^Subject: //p')"
+  if [[ -n "$SUBJECT" ]] && grep -qxF -- "$SUBJECT" <<<"$APPLIED_SUBJECTS"; then
+    echo "==> Already applied: $(basename "$PATCH_FILE")"
+    continue
+  fi
+  echo "==> Applying $(basename "$PATCH_FILE")..."
   if ! git am --3way "$PATCH_FILE"; then
-    echo "ERROR: patch failed to apply cleanly." >&2
-    echo "Run 'git am --abort' in $TARGET, then apply patches/0001-atak-plugin-repo.patch manually." >&2
+    echo "ERROR: $(basename "$PATCH_FILE") failed to apply cleanly." >&2
+    echo "Run 'git am --abort' in $TARGET, then apply the remaining files in $PATCH_DIR manually, in order." >&2
     exit 1
   fi
-fi
+done
 
 echo "==> Installing dependencies..."
 npm install
@@ -57,5 +67,6 @@ else
 fi
 
 echo
-echo "==> Done. In TAK Portal, open Plugin Manager -> ATAK Update Server to enable it."
+echo "==> Done. In TAK Portal, open Plugin Manager -> ATAK Update Server, create a device token"
+echo "    for each device (devices are refused until one exists), and save."
 echo "    See docs/atak-plugin-repo.md in the TAK Portal checkout for setup + troubleshooting."
