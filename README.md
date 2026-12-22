@@ -6,6 +6,20 @@ installed and updated on ATAK devices straight from TAK Portal, through ATAK's b
 **Settings → TAK Package Mgmt Preferences → Remote Repository Configuration → Update Server URL**.
 No separate distribution server is needed.
 
+**New to TAK?** ATAK (Team Awareness Kit for Android) is a map app that shows a team where everyone is, and plugins add
+tools to it. TAK Portal is a web page for managing a TAK server's users and plugins. Without this, someone has to copy
+each plugin file onto each phone by hand. With it, a phone fetches plugins from your own server.
+
+**Is this for you?** Yes, if you already run TAK Portal and look after several ATAK devices.
+
+**What you need**
+
+- A TAK Portal server you can sign in to over SSH, installed from its git repository, with git, Node.js and npm
+- TAK Portal reachable at an `https://` address from the devices
+- ATAK on the devices, and a few minutes with each one to enter the address and token
+
+**In short:** [install it](#install), [create a token](#configure), then enter the address and token on each device.
+
 This repo does not contain TAK Portal itself. It ships the feature as `git am` patches that the
 installer applies to an existing TAK Portal checkout.
 
@@ -38,6 +52,9 @@ The installer applies each patch that is not already in the checkout, runs `npm 
 TAK Portal runs under Docker (`./takportal` plus `docker`), rebuilds and restarts the container.
 Re-running it after pulling this repo applies only the new patches.
 
+If the installer says your checkout has uncommitted changes, run `git stash -u` in the TAK Portal folder, run the
+installer again, then `git stash pop`.
+
 If you deploy with the documented Caddy + Authentik setup, add `/repo/*` to the `@public` path list
 in your Caddyfile (see `docs/caddy.md` in the patched TAK Portal). ATAK's update client cannot sign
 in to Authentik, so `/repo/*` must bypass forward-auth; TAK Portal then enforces its own device
@@ -52,6 +69,16 @@ authentication on those routes.
 5. On each device, set the Update Server URL to the repo URL shown in the panel
    (e.g. `https://portal.example.org/repo/`) and sync. When ATAK asks for a login, enter any
    username and the token as the password.
+
+**Check that it works:** on one device, open **Settings → TAK Package Mgmt Preferences → Remote Repository
+Configuration**, sync, and look for your plugins in ATAK's plugin list.
+
+| Problem | What to check |
+|---|---|
+| ATAK refuses the address | It must start with `https://` and end with `/repo/` |
+| ATAK asks for the login again and again | Enter the token as the **password**. If it was lost, create a new one |
+| A sign-in page appears, or sync fails behind Caddy | Add `/repo/*` to the `@public` list, as described under [Install](#install) |
+| A plugin is missing | It must match the device's ATAK version, and be listed in Plugin Manager |
 
 Settings are stored in TAK Portal's `data/settings.json`:
 
