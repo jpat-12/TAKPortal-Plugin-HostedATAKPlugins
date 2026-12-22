@@ -10,7 +10,11 @@ the template's secret-scan preflight and stage files by name before every commit
 ## Shape
 - This repo is only numbered patches (`patches/000N-*.patch`) plus `install.sh`, which
   applies them in order to an existing TAK Portal checkout. There is no code to build here.
-- Patches target TAK Portal 1.3.58; the repo-index protocol was read from ATAK-CIV 5.6.0.
+- Patches target TAK Portal 1.3.58; the ATAK side targets 5.6.0.
+- TAK Portal 1.3.74 and later has its own plugin hosting, and patch 0001 no longer applies to
+  current TAK Portal. See the status note in PLAN.md before adding a patch.
+- Read ATAK behavior from the published source (TAK-Product-Center/atak-civ). Never decompile the
+  SDK: its license forbids it.
 
 ## Build environment
 - Node, at whatever version the target TAK Portal's `package.json` `engines` requires.

@@ -8,27 +8,31 @@ distribution server required.
 
 This document is a complete, step-by-step implementation plan: what to build, why, in what order,
 and how to verify each step. It assumes a working clone of TAK Portal and basic Node/Express
-familiarity, but explains every ATAK-specific detail from scratch, since that protocol is
-undocumented and was reverse-engineered from the ATAK-CIV 5.6.0 SDK.
+familiarity, but explains every ATAK-specific detail from scratch, since there is no written
+spec for that protocol.
+
+> **Status:** built as `patches/0001` and `0002` for TAK Portal 1.3.58. Since 1.3.74 TAK Portal has
+> its own way to do this: Plugin Manager builds the plugin list and copies it to the TAK Server's
+> `/update` folder, and the enrollment and preference QR codes point ATAK at it. Patch 0001 no longer
+> applies to current TAK Portal. Check that built-in feature first.
 
 ---
 
-## 0. Background — how this was figured out
+## 0. Background — where the ATAK facts come from
 
-The ATAK side of this plan is what the client code does, in package
-`com.atakmap.android.update`, specifically:
+There is no public spec for this protocol. The ATAK side of this plan is what the client code does.
+Check it against ATAK-CIV's published source,
+[TAK-Product-Center/atak-civ](https://github.com/TAK-Product-Center/atak-civ), in
+`atak/ATAK/app/src/main/java/com/atakmap/android/update/`:
 
 - `RemoteProductProvider` — drives the whole "Update Server" preference feature
 - `ProductRepository` / `ProductInformation` — parse the plugin list file
-- `GetRepoIndexOperation` / `RepoIndexRequest` — fetch the plugin list file
-- `GetApkOperation` / `ApkFileRequest` — fetch an individual plugin APK
+- `http/GetRepoIndexOperation` / `http/RepoIndexRequest` — fetch the plugin list file
+- `http/GetApkOperation` / `http/ApkFileRequest` — fetch an individual plugin APK
 
-Check it against ATAK-CIV's published source, https://github.com/TAK-Product-Center/atak-civ.
-Preference key names were confirmed against `ATAK-CIV-5.6.0-SDK/docs/preferences.txt`.
-
-This matters because **there is no public spec for this protocol** — everything below is derived
-directly from what the ATAK client code actually does, not from documentation. Treat the ATAK-side
-behavior in this doc as authoritative; it is not a guess.
+The published source is 5.5.1.9 and the feature targets 5.6.0, so confirm on a 5.6 phone.
+Don't decompile the SDK's `main.jar`: its license forbids it.
+The preference names are in the SDK's `docs/preferences.txt`.
 
 ---
 
@@ -203,7 +207,7 @@ repo (branch `main`):
 
 1. Fork `https://github.com/AdventureSeeker423/TAK-Portal` on GitHub (or clone directly if you have
    push access / are just running this privately).
-2. Clone locally, e.g. into `D:\Active - Jonathan\GitHub Projects\TAK-Portal`.
+2. Clone it locally.
 3. Create a feature branch: `git checkout -b feature/atak-plugin-repo`.
 4. `npm install` and confirm the existing app boots (`node server.js` or whatever `takportal start`
    wraps) before making changes, so you have a clean baseline to diff against.
@@ -223,7 +227,7 @@ the right choice here specifically because TAK Portal runs in a plain Node Docke
 Android tooling — shelling out to `aapt`/`aapt2` would add a whole SDK dependency to the image.
 
 **Why this matters for correctness:** ATAK's own sideload path (`ProductInformation.createImpl`,
-see §0) reads exactly two `<meta-data>` keys off the APK to determine plugin
+§0) reads exactly two `<meta-data>` keys off the APK to determine plugin
 compatibility:
 - `plugin-api` → this is your `takRequirement` field
 - `app_desc` → optional, a plugin-supplied description string, useful as a fallback for the
