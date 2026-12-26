@@ -1,3 +1,15 @@
+# Private files, SDK files and builds that must never be committed
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+credentials.json
+*.har
+*.pcap
+CoreConfig.xml
+
 # Upstream clone (its own git repo, tracked separately)
 /TAK-Portal/
 
