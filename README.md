@@ -6,6 +6,16 @@ installed and updated on ATAK devices straight from TAK Portal, through ATAK's b
 **Settings → TAK Package Mgmt Preferences → Remote Repository Configuration → Update Server URL**.
 No separate distribution server is needed.
 
+## What it looks like
+
+![The ATAK Update Server panel in TAK Portal, with the address for devices, the device access setting, a Create token button and three device tokens that can be revoked](docs/images/atak-update-server.png)
+
+*The panel this adds to TAK Portal's Plugin Manager page. Devices use the address and a token to get plugins. Made-up data.*
+
+![TAK Portal's Plugin Manager page listing three downloaded plugins](docs/images/plugin-manager.png)
+
+*The plugins already in Plugin Manager are the ones ATAK devices can install. Made-up data.*
+
 **New to TAK?** ATAK (Team Awareness Kit for Android) is a map app that shows a team where everyone is, and plugins add
 tools to it. TAK Portal is a web page for managing a TAK server's users and plugins. Without this, someone has to copy
 each plugin file onto each phone by hand. With it, a phone fetches plugins from your own server.
